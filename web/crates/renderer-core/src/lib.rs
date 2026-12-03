@@ -1,0 +1,48 @@
+#[path = "upstream/formats.rs"]
+pub mod formats;
+#[path = "upstream/particles.rs"]
+pub mod particles;
+#[path = "upstream/presentation_assets.rs"]
+pub mod presentation_assets;
+#[path = "upstream/render_ui.rs"]
+pub mod render_ui;
+#[path = "../../../../src/runtime.rs"]
+pub mod runtime;
+#[path = "upstream/skin_render_mode.rs"]
+pub mod skin_render_mode;
+#[path = "upstream/sono_overlay_scoring.rs"]
+pub mod sono_overlay_scoring;
+#[path = "upstream/watch.rs"]
+pub mod watch;
+#[path = "upstream/watch_diagnostics.rs"]
+pub mod watch_diagnostics;
+#[path = "upstream/watch_runtime.rs"]
+pub mod watch_runtime;
+
+#[path = "../../../../src/watch_block_policy.rs"]
+pub(crate) mod watch_block_policy;
+#[path = "../../../../src/watch_memory_address.rs"]
+pub(crate) mod watch_memory_address;
+#[path = "../../../../src/watch_numeric.rs"]
+pub(crate) mod watch_numeric;
+
+#[cfg(test)]
+#[path = "runtime_browser_tests.rs"]
+mod runtime_browser_tests;
+
+mod export_control;
+mod export_progress;
+mod performance;
+mod sono_gcc;
+
+mod browser_export_end;
+mod browser_formats;
+mod browser_gpu;
+mod browser_presentation;
+mod renderer;
+pub use browser_gpu::{PreparedGpuFrame, TextureInfo};
+
+pub use renderer::{
+    BrowserRenderer, EffectClipBinding, FrameAudioEvents, FrameLayer, FrameLayerKind, FramePacket,
+    FrameTextureRef, RenderedFrame, UnsupportedFeature,
+};

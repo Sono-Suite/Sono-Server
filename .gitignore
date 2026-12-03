@@ -31,3 +31,52 @@ build/
 # Logs
 logs/
 *.log
+
+.cache/
+.verification/
+target/
+
+.npm/
+
+# Temporary compilation and extraction
+temp_extracted/
+tmp/
+temp/
+*.tmp
+
+# Frontend tooling
+.svelte-kit/
+.vite/
+coverage/
+.vercel/
+.netlify/
+
+# Rust build artifacts
+*.pdb
+**/*.rs.bk
+
+# Runtime data and backups
+backups/
+*.bak
+*.backup
+*.tar.gz
+
+# Credentials and certificates
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Operating system files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE configuration
+.vscode/
+.idea/
+
+# Package manager logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*

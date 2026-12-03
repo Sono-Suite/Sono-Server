@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
+const { ensureFrontendBuilt } = require('./frontend-lifecycle');
 
 const { UPLOADS_DIR, ENGINES_POOL_DIR, LEVELS_POOL_DIR, SOURCE_DIR, TEMP_EXTRACT_DIR } = require('./config.js');
 const { hasPackageFiles, hasLevelConfigurations, cleanBuildTargets, getAvailableEngines } = require('./install-helpers.js');
@@ -27,6 +28,13 @@ const askQuestion = (query) => new Promise((resolve) => rl.question(query, resol
 // This function runs the Sonolus server
 const runSonoServer = async function () {
     console.log('\n[INFO] Launching the Sonolus Server');
+
+    try {
+        ensureFrontendBuilt();
+    } catch (frontendError) {
+        console.error('[ERROR] Could not prepare the SvelteKit frontend:', frontendError.message);
+        return;
+    }
 
     // 1. Close this temporary configuration readline instance right before handing over control
     rl.close();

@@ -10,25 +10,44 @@
     "dev-tutorial": "sonolus-cli --dev ./tutorial",
     "build-engine": "sonolus-cli --build ./play && sonolus-cli --build ./watch && sonolus-cli --build ./preview && sonolus-cli --build ./tutorial",
     "pack-server": "sonolus-pack",
-    "start": "node index.js",
+    "start": "node start.js",
     "dev-server": "sonolus-pack && node index.js",
+    "install:web": "npm --prefix ./web ci",
     "build-web": "npm --prefix ./web run build",
-    "build:cli-exe": "boxednode --source install.js --target dist/sono-server.exe --openssl-no-asm"
+    "dev-web": "npm --prefix ./web run dev",
+    "setup": "node install.js",
+    "dev-backend": "node index.js",
+    "check-web": "npm --prefix ./web run check",
+    "test:web": "npm --prefix ./web test",
+    "build:cli-exe": "boxednode --source install.js --target dist/sono-server.exe --openssl-no-asm",
+    "test:backend": "node --test tests/*.test.js"
   },
   "devDependencies": {
-    "@sonolus/core": "~7.15.3",
-    "@sonolus/sonolus.js": "~9.7.3",
+    "@sonolus/core": "~7.16.0",
+    "@sonolus/sonolus.js": "~9.7.5",
     "boxednode": "^3.0.1",
     "esbuild": "^0.28.2"
   },
   "dependencies": {
-    "@sonolus/express": "^7.5.4",
+    "@sonolus/express": "^7.6.0",
     "@sonolus/pack": "^5.5.1",
     "adm-zip": "^0.6.1",
-    "express": "^4.22.3",
+    "express": "^5.3.0",
     "express-rate-limit": "^8.7.0",
     "ffmpeg-static": "^5.3.0",
     "fluent-ffmpeg": "^2.1.3",
-    "sharp": "^0.35.4"
+    "mariadb": "^3.5.4",
+    "mysql2": "^3.24.5",
+    "pg": "^8.23.1",
+    "pg-hstore": "^2.3.4",
+    "qrcode": "^1.5.4",
+    "sequelize": "^6.37.8",
+    "sharp": "^0.35.4",
+    "sqlite3": "^6.0.1"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "ffmpeg-static@5.3.0": true,
+    "sqlite3@6.0.1": true
   }
 }

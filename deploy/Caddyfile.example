@@ -1,0 +1,6 @@
+# Optional proxy for the existing standalone Sono-Server process.
+# Set SONO_SITE_ADDRESS to its existing hostname, such as sono.nexint.ca.
+# Keep this hostname and backend independent from nexint.ca and api.nexint.org.
+{$SONO_SITE_ADDRESS} {
+    reverse_proxy 127.0.0.1:39039
+}

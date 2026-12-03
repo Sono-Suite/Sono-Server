@@ -2,20 +2,24 @@ const { dateOptions } = require('./config.js');
 global.DateFormatter = new Intl.DateTimeFormat(undefined, dateOptions); // Ensures a global Date Formatter usable in any bot.
 
 const express = require('express');
-const { Sonolus, SonolusSpaShare } = require('@sonolus/express');
+const { Sonolus, SonolusSpaShare, paginateItems } = require('@sonolus/express');
 const fs = require('fs');
 const path = require('path');
 const { execSync, spawn } = require('child_process');
 const AdmZip = require('adm-zip');
 const rateLimit = require('express-rate-limit');
 const readline = require('readline');
+const { assertFrontendBuild, sharePaths } = require('./frontend-lifecycle');
+const { sequelize: database } = require('./community/models');
+const { setupSonolusCommunity } = require('./community/sonolus');
+const { setupPublicCommunityApi } = require('./community/public-api');
 
 // Logging script
 // This might honestly be offloaded to a seperate "functions" folder lol
 // Part of the AI generated fixing.
 // INFO: number, text: text, debugToggle: boolean (optional)
-const logging = function(info, text, debugOnly = false){
-    if(debug || !debugOnly){
+const logging = function (info, text, debugOnly = false) {
+    if (debug || !debugOnly) {
         console.log(`[${info}] ${text}`);
     }
 }
@@ -45,28 +49,54 @@ const startTime = Date.now();
 let newStart = Date.now();
 
 // dependancies
-const { PORT, UPLOADS_DIR, ENGINES_POOL_DIR, LEVELS_POOL_DIR, BANNER_POOL_DIR, SOURCE_DIR, TEMP_EXTRACT_DIR, ADDRESS } = require('./config');
+const {
+    PORT,
+    UPLOADS_DIR,
+    ENGINES_POOL_DIR,
+    LEVELS_POOL_DIR,
+    BANNER_POOL_DIR,
+    SOURCE_DIR,
+    TEMP_EXTRACT_DIR,
+    ADDRESS,
+    LEVELS_PER_PAGE,
+} = require('./config');
 const { processExtractedFiles } = require('./decompiler');
-const { title, desc, https, debug, baseUrl } = require('./config');
+const {
+    title, desc, https, debug, baseUrl, sonolusPublicUrl
+} = require('./config');
 if (!baseUrl.startsWith('/') || !baseUrl.endsWith('/')) {
     throw new Error('config.js baseUrl must start and end with a slash (for example, / or /server/).');
 }
 const basePath = baseUrl === '/' ? '' : baseUrl.slice(0, -1);
 
 const app = express();
+app.set('trust proxy', 1);
 let serverInstance = null;
 let isShuttingDown = false;
 
+// modify time?
+const levelModifiedTimes = new Map();
+
 // Rate limiter
 const apiLimiter = rateLimit({
-    windowMs: 1 * 60 * 1000,
-    max: 100,
-    statusCode: 429,
-    message: { error: "Too many requests. Exponential backoff activated." },
+    windowMs: 60 * 1000,
+    limit: 300,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
+    message: {
+        error: "Too many requests. Please try again later."
+    },
 });
-app.use(apiLimiter);
+
+// Apply these before the corresponding routers.
+app.use('/sonolus', apiLimiter);
+
+if (basePath) {
+    app.use(`${basePath}/sonolus`, apiLimiter);
+}
+
+// Example: mount writeLimiter on your actual
+// likes/comments POST routes, not all requests.
 
 // Get the health of the server with the endpoint: /health
 app.get('/health', (req, res) => {
@@ -76,7 +106,7 @@ app.get('/health', (req, res) => {
 
 logging(LOG_TYPE.INFO, "Debug mode is enabled.", true);
 
-    
+
 logging(LOG_TYPE.SUCCESS, "Phase 1 has begun.");
 logging(LOG_TYPE.INFO, "Phase 1: Loading engines, levels and banners.\n");
 newStart = Date.now();
@@ -87,6 +117,7 @@ Is this inefficient? Yes, but it allows for MASSIVE flexibility and ease of use.
 I want this program to be as painless as possible. I want people to use it.
 */
 function generateSourceOnTheFly() {
+    levelModifiedTimes.clear();
     if (debug) console.log('[INFO] Generating Source...');
     try {
         // Delete the source and temporary directories
@@ -154,16 +185,56 @@ function generateSourceOnTheFly() {
         if (fs.existsSync(LEVELS_POOL_DIR)) {
             const levelItems = fs.readdirSync(LEVELS_POOL_DIR);
 
-            // Loop through each individual item directory inside the levels pool
+            const levelsSourceDir = path.join(SOURCE_DIR, 'levels');
+
             levelItems.forEach(itemFolder => {
                 const itemFolderPath = path.join(LEVELS_POOL_DIR, itemFolder);
 
-                if (fs.statSync(itemFolderPath).isDirectory()) {
-                    logging(LOG_TYPE.INFO, `Processing level: ${itemFolder}`, true);
+                if (!fs.statSync(itemFolderPath).isDirectory()) {
+                    return;
+                }
 
-                    // Route the compilation pass pointing specifically to this individual subfolder path block context
-                    const levelsProcessed = processExtractedFiles(itemFolderPath, 'levels', itemFolderPath, prioritizedEnginesList);
-                    if (levelsProcessed) compiledAny = true;
+                logging(LOG_TYPE.INFO, `Processing level: ${itemFolder}`, true);
+
+                // Get modification time from the REAL source folder.
+                const lastModified = fs.statSync(itemFolderPath).mtimeMs;
+
+                // See which compiled levels exist BEFORE processing this folder.
+                const before = new Set(
+                    fs.existsSync(levelsSourceDir)
+                        ? fs.readdirSync(levelsSourceDir)
+                        : []
+                );
+
+                // Compile/decompile the level like normal.
+                const levelsProcessed = processExtractedFiles(
+                    itemFolderPath,
+                    'levels',
+                    itemFolderPath,
+                    prioritizedEnginesList
+                );
+
+                if (levelsProcessed) compiledAny = true;
+
+                // See what exists AFTER processing.
+                const after = fs.existsSync(levelsSourceDir)
+                    ? fs.readdirSync(levelsSourceDir)
+                    : [];
+
+                // Anything new must have come from this source folder.
+                for (const compiledLevel of after) {
+                    if (!before.has(compiledLevel)) {
+                        levelModifiedTimes.set(
+                            compiledLevel,
+                            lastModified
+                        );
+
+                        logging(
+                            LOG_TYPE.INFO,
+                            `Mapped ${compiledLevel} to modified time ${lastModified}`,
+                            true
+                        );
+                    }
                 }
             });
 
@@ -171,7 +242,6 @@ function generateSourceOnTheFly() {
             // not sure what this was on, i think AI was tripping :sob:
             // this works, dont touch it lol
             const enginesSourceDir = path.join(SOURCE_DIR, 'engines');
-            const levelsSourceDir = path.join(SOURCE_DIR, 'levels');
 
             if (fs.existsSync(levelsSourceDir) && fs.existsSync(enginesSourceDir)) {
 
@@ -201,7 +271,20 @@ function generateSourceOnTheFly() {
                                 }
 
                                 lvlJson.engine = targetEngine;
-                                fs.writeFileSync(lvlItemPath, JSON.stringify(lvlJson, null, 4), 'utf8');
+                                const lastModified = levelModifiedTimes.get(lvlFolder);
+
+                                if (lastModified !== undefined) {
+                                    lvlJson.meta = {
+                                        ...(lvlJson.meta ?? {}),
+                                        lastModified
+                                    };
+                                }
+
+                                fs.writeFileSync(
+                                    lvlItemPath,
+                                    JSON.stringify(lvlJson, null, 4),
+                                    'utf8'
+                                );
                                 logging(LOG_TYPE.INFO, `Mapped the level [${lvlFolder}] to the directory: ${targetEngine}`, true);
                             } catch (e) {
                                 console.error(`[ERROR] Level ${lvlFolder} refused to load.`, e.message);
@@ -218,7 +301,6 @@ function generateSourceOnTheFly() {
     // TODO: Change
     try {
         if (debug) console.log('[INFO] Finding banners...');
-        const { BANNER_POOL_DIR } = require('./config');
         const bannerPoolFiles = fs.readdirSync(BANNER_POOL_DIR);
         if (bannerPoolFiles.length > 0) {
             const bannerProcessed = processExtractedFiles(BANNER_POOL_DIR, 'banners', BANNER_POOL_DIR);
@@ -306,7 +388,7 @@ if (https) {
     httpStatus = "https://";
 }
 const sonolus = new Sonolus({
-    address: `${httpStatus}${ADDRESS}:${PORT}`,
+    address: sonolusPublicUrl
 });
 
 // what?
@@ -315,14 +397,157 @@ try {
     const absolutePackPath = path.resolve(__dirname, 'pack');
     logging(LOG_TYPE.INFO, `Sonolus is now loading files from ${absolutePackPath}`, true);
     sonolus.load(absolutePackPath);
+    // Sort the actual level array newest -> oldest once.
+    sonolus.level.items.sort((a, b) => {
+        const aTime = levelModifiedTimes.get(a.name) ?? 0;
+        const bTime = levelModifiedTimes.get(b.name) ?? 0;
+
+        return bTime - aTime;
+    });
+
+    function getSearchText(value) {
+        if (value === null || value === undefined) return '';
+
+        if (typeof value === 'string' ||
+            typeof value === 'number' ||
+            typeof value === 'boolean') {
+            return String(value);
+        }
+
+        if (Array.isArray(value)) {
+            return value.map(getSearchText).join(' ');
+        }
+
+        if (typeof value === 'object') {
+            return Object.values(value)
+                .map(getSearchText)
+                .join(' ');
+        }
+
+        return '';
+    }
+
+    // Only override listHandler because you want a custom page size.
+    sonolus.level.listHandler = (query) => {
+        const page = Number(query.page ?? 0);
+
+        const keywords =
+            query.search?.type === 'quick'
+                ? String(query.search.options.keywords ?? '').trim().toLowerCase()
+                : '';
+
+        let items = [...sonolus.level.items];
+
+        if (keywords) {
+            const terms = keywords.split(/\s+/).filter(Boolean);
+
+            items = items
+                .filter((level) => {
+                    const searchableText = [
+                        level.name,
+                        level.title,
+                        level.artists,
+                        level.author,
+                        level.engine,
+                        level.rating,
+                        `level ${level.rating}`
+                    ]
+                        .map(getSearchText)
+                        .join(' ')
+                        .toLowerCase();
+
+                    return terms.every((term) =>
+                        searchableText.includes(term)
+                    );
+                })
+                .sort((a, b) => {
+                    const aText = [
+                        a.name,
+                        a.title,
+                        a.artists,
+                        a.author,
+                        a.engine?.name,
+                        a.engine?.title
+                    ]
+                        .filter(Boolean)
+                        .join(' ')
+                        .toLowerCase();
+
+                    const bText = [
+                        b.name,
+                        b.title,
+                        b.artists,
+                        b.author,
+                        b.engine?.name,
+                        b.engine?.title
+                    ]
+                        .filter(Boolean)
+                        .join(' ')
+                        .toLowerCase();
+
+                    const aExact = aText === keywords ? 1 : 0;
+                    const bExact = bText === keywords ? 1 : 0;
+
+                    return bExact - aExact;
+                });
+        }
+
+        return {
+            searches: sonolus.level.searches,
+            ...paginateItems(items, page, LEVELS_PER_PAGE)
+        };
+    };
 } catch (loadError) {
     console.error('[ERROR] Conflict has occured:', loadError.message);
     process.exit(1);
 }
 
-// Advertise the request's reachable host in Sonolus items (0.0.0.0 is only for binding).
+setupSonolusCommunity(sonolus);
+setupPublicCommunityApi(app, sonolus, basePath);
+
 app.use((req, res, next) => {
-    sonolus.address = `${httpStatus}${req.get('host')}${basePath}`;
+    res.on('finish', () => {
+        if (res.statusCode >= 400 && req.path.startsWith('/sonolus')) {
+            console.log('[SONOLUS ERROR]', {
+                method: req.method,
+                path: req.originalUrl,
+                status: res.statusCode
+            });
+        }
+    });
+
+    next();
+});
+app.use('/sonolus/authenticate', express.raw({
+    type: 'application/json',
+    limit: '64kb'
+}));
+app.use('/sonolus/authenticate', (req, res, next) => {
+    const body = req.body;
+
+    if (Buffer.isBuffer(body)) {
+        try {
+            const request = JSON.parse(body.toString('utf8'));
+
+            console.log('[AUTH VALIDATION DEBUG]', {
+                isBuffer: true,
+                addressMatches: request.address === sonolus.address,
+                receivedAddress: request.address,
+                expectedAddress: sonolus.address,
+                timestampAgeMs: Date.now() - request.time
+            });
+console.log('[CLOCK DEBUG]', {
+    serverTime: new Date().toISOString(),
+    clientRequestTime: new Date(request.time).toISOString(),
+    differenceSeconds: (Date.now() - request.time) / 1000
+});
+        } catch {
+            console.log('[AUTH VALIDATION DEBUG] Invalid JSON');
+        }
+    } else {
+        console.log('[AUTH VALIDATION DEBUG] Body is not a Buffer');
+    }
+
     next();
 });
 
@@ -330,36 +555,88 @@ app.use(sonolus.router);
 if (basePath) app.use(basePath, sonolus.router);
 
 app.use((err, req, res, next) => {
-    console.error('[ERROR] Unhandled exception has occured in the sonolus router:', err.stack);
-    res.status(500).json({ error: 'Internal Server Error', description: err.message });
+    console.error(
+        '[ERROR] Unhandled exception has occured in the sonolus router:',
+        err.stack
+    );
+
+    if (res.headersSent) {
+        return next(err);
+    }
+
+    return res.status(500).json({
+        error: 'Internal Server Error',
+        description: err.message
+    });
 });
 
-// Serve the official Sonolus Server Web single-page client and its share links.
-const webDirectory = path.join(__dirname, 'web');
+// Serve only an installer-built SvelteKit static artifact. Runtime never installs
+// dependencies or builds frontend code, so direct starts remain predictable.
+let webBuildDirectory;
 try {
-    if (!fs.existsSync(path.join(webDirectory, 'node_modules', '.package-lock.json'))) {
-        logging(LOG_TYPE.INFO, 'Installing web client dependencies.');
-        execSync('npm ci', { cwd: webDirectory, stdio: 'inherit' });
-    }
-
-    const translationsDirectory = path.join(webDirectory, 'src', 'i18n');
-    const missingTranslations = fs.readdirSync(translationsDirectory, { withFileTypes: true })
-        .filter((entry) => entry.isDirectory())
-        .some((entry) => !fs.existsSync(path.join(translationsDirectory, `generated-${entry.name}.ts`)));
-    if (missingTranslations) {
-        logging(LOG_TYPE.INFO, 'Generating missing web client translations.');
-        execSync('npm run generate-i18n', { cwd: webDirectory, stdio: 'inherit' });
-    }
-
-    logging(LOG_TYPE.INFO, 'Building web client from config.js settings.');
-    execSync('npm run build', { cwd: webDirectory, stdio: 'inherit' });
-} catch (webBuildError) {
-    console.error('[ERROR] Failed to build the web client.', webBuildError.message);
+    webBuildDirectory = assertFrontendBuild(__dirname);
+} catch (frontendError) {
+    console.error(`[ERROR] ${frontendError.message}`);
     process.exit(1);
 }
 
-const webShareRouter = new SonolusSpaShare(path.join(webDirectory, 'dist')).router;
-app.use(basePath || '/', webShareRouter);
+const webShareRouter = new SonolusSpaShare(webBuildDirectory).router;
+
+// A known Sonolus endpoint that is not installed remains an API 404. Do not let
+// the website fallback turn protocol typos into HTML responses.
+app.use((req, res, next) => {
+
+    const sonolusPrefixes = [
+        '/sonolus',
+        ...(basePath ? [`${basePath}/sonolus`] : [])
+    ];
+
+    const isSonolusPath = sonolusPrefixes.some(
+        (prefix) =>
+            req.path === prefix ||
+            req.path.startsWith(`${prefix}/`)
+    );
+
+    if (!isSonolusPath) {
+        return next();
+    }
+
+    return res.status(404).json({
+        error: 'Not Found'
+    });
+});
+
+const frontendMount = basePath || '/';
+app.use(frontendMount, (req, res, next) => {
+    const match = req.path.match(/^\/([^/]+)\/[^/]+\/?$/);
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+    if (!match || !sharePaths.has(match[1])) return next();
+    return webShareRouter(req, res, next);
+});
+
+// SvelteKit static assets and the prerendered root. Express strips basePath
+// while serving; Vite's generated asset links already include that base.
+
+app.use(frontendMount, express.static(webBuildDirectory, {
+    index: 'index.html',
+    fallthrough: true,
+    redirect: false,
+}));
+
+// Fallback for client-side SvelteKit routes.
+app.use(frontendMount, (req, res, next) => {
+    if (
+        (req.method !== 'GET' && req.method !== 'HEAD') ||
+        !req.accepts('html')
+    ) {
+        return next();
+    }
+
+    return res.sendFile(
+        path.join(webBuildDirectory, '200.html')
+    );
+});
+
 
 // OFFLINE TERMINAL TERMINATION BLUEPRINT
 function safeShutdown(triggerSource) {
@@ -383,7 +660,7 @@ function safeShutdown(triggerSource) {
     }
 }
 
-function cleanupAndExit() {
+async function cleanupAndExit() {
     try {
         if (typeof rl !== 'undefined') {
             rl.close();
@@ -396,6 +673,12 @@ function cleanupAndExit() {
         console.error('[ERROR] Could not clean up temp directory.', cleanupError.message);
     }
     console.log('[INFO] Sonolus Server has stopped. Goodbye!\n');
+    try {
+        await database.close();
+        logging(LOG_TYPE.INFO, 'Database connection closed.');
+    } catch (error) {
+        console.error('[WARN] Database shutdown failed:', error.message);
+    }
     process.exit(0);
 }
 
@@ -529,7 +812,44 @@ rl.on('line', async (line) => {
 });
 
 // Fire runtime listener
-startServerWithBackoff();
+
+
+async function initializeServer() {
+    try {
+        await database.authenticate();
+
+        logging(
+            LOG_TYPE.SUCCESS,
+            `Database connected successfully (${database.getDialect()}).`
+        );
+
+        await database.sync();
+
+        logging(
+            LOG_TYPE.SUCCESS,
+            'Database models synchronized successfully.'
+        );
+
+        startServerWithBackoff();
+    } catch (error) {
+        logging(
+            LOG_TYPE.CRITICAL,
+            `Database initialization failed: ${error.message}`
+        );
+
+        process.exitCode = 1;
+        rl.close();
+
+        try {
+            await database.close();
+        } catch (closeError) {
+            console.error('[WARN] Database cleanup failed:', closeError);
+        }
+    }
+}
+
+initializeServer();
+
 
 process.on('SIGINT', () => safeShutdown('TERMINAL_KEYBOARD_INTERRUPT'));
 process.on('SIGTERM', () => safeShutdown('SYSTEM_SIGTERM'));
