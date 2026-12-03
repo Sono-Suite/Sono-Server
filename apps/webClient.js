@@ -286,8 +286,8 @@ module.exports = {
         try {
             const url = new URL(apiServer);
 
-            if (url.protocol !== "wss:") {
-                log.warn("NexAPI requires a secure WebSocket URL.");
+            if (url.protocol !== "wss:" && url.protocol !== "https:") {
+                log.warn("NexAPI requires a secure connection.");
                 return;
             }
         } catch {
