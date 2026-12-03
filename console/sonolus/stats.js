@@ -12,7 +12,7 @@ module.exports = {
     },
 
     async command(input) {
-        if (input !== "sono stats") return false;
+        if (input !== "/sono stats") return false;
 
         const sonolus = getSonolus();
 
