@@ -1,9 +1,21 @@
-const { ensureFrontendBuilt } = require("./frontend-lifecycle");
+
+const {
+    ensureFrontendBuilt,
+    assertFrontendBuild
+} = require("./frontend-lifecycle");
 
 process.chdir(__dirname);
 
 try {
-    ensureFrontendBuilt();
+    if (process.env.REBUILD_FRONTEND === "true") {
+        ensureFrontendBuilt();
+    } else {
+        try {
+            assertFrontendBuild();
+        } catch {
+            ensureFrontendBuilt();
+        }
+    }
 } catch (error) {
     console.error(
         "[ERROR] Could not prepare the SvelteKit frontend:",
