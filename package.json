@@ -11,7 +11,7 @@
     "build-engine": "sonolus-cli --build ./play && sonolus-cli --build ./watch && sonolus-cli --build ./preview && sonolus-cli --build ./tutorial",
     "pack-server": "sonolus-pack",
     "start": "node start.js",
-    "dev-server": "sonolus-pack && node index.js",
+    "dev-server": "node start.js",
     "install:web": "npm --prefix ./web ci",
     "build-web": "npm --prefix ./web run build",
     "dev-web": "npm --prefix ./web run dev",
@@ -29,6 +29,7 @@
     "esbuild": "^0.28.2"
   },
   "dependencies": {
+    "@nexint/lumina": "^0.8.5",
     "@sonolus/express": "^7.6.0",
     "@sonolus/pack": "^5.5.1",
     "adm-zip": "^0.6.1",
