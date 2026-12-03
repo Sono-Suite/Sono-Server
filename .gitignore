@@ -5,9 +5,6 @@ dist
 pack/
 source/
 build/
-!web/dist/
-!web/dist/**
-
 
 # Environment variables
 .env
@@ -80,3 +77,9 @@ desktop.ini
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+
+# Community runtime data
+/data/
+
+# Legacy frontend output
+/web/dist/
