@@ -1,20 +1,26 @@
 
 const {
     ensureFrontendBuilt,
-    assertFrontendBuild
+    assertFrontendBuild,
+    isFrontendOutdated
 } = require("./frontend-lifecycle");
 
 process.chdir(__dirname);
 
 try {
-    if (process.env.REBUILD_FRONTEND === "true") {
-        ensureFrontendBuilt();
-    } else {
+    let rebuild = process.env.REBUILD_FRONTEND === "true";
+
+    if (!rebuild) {
         try {
             assertFrontendBuild();
+            rebuild = isFrontendOutdated();
         } catch {
-            ensureFrontendBuilt();
+            rebuild = true;
         }
+    }
+
+    if (rebuild) {
+        ensureFrontendBuilt();
     }
 } catch (error) {
     console.error(

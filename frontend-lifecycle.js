@@ -24,6 +24,39 @@ function assertFrontendWorkspace(root = __dirname) {
     return frontendDirectory;
 }
 
+function getFrontendRevision(root = __dirname) {
+    try {
+        return execSync(
+            'git log -1 --format=%H -- web/ src/ .cargo/ rust-toolchain rust-toolchain.toml',
+            {
+                cwd: root,
+                encoding: 'utf8',
+                stdio: ['ignore', 'pipe', 'ignore']
+            }
+        ).trim();
+    } catch {
+        return null;
+    }
+}
+
+function isFrontendOutdated(root = __dirname) {
+    const revision = getFrontendRevision(root);
+
+    if (!revision) return false;
+
+    const revisionFile = path.join(
+        root, 'web', 'build', '.revision'
+    );
+
+    if (!fs.existsSync(revisionFile)) return true;
+
+    const builtRevision = fs.readFileSync(
+        revisionFile, 'utf8'
+    ).trim();
+
+    return revision !== builtRevision;
+}
+
 function assertFrontendBuild(root = __dirname) {
     const frontendDirectory = assertFrontendWorkspace(root);
     const outputDirectory = path.join(frontendDirectory, 'build');
@@ -45,14 +78,30 @@ function ensureFrontendBuilt({ root = __dirname, run = execSync } = {}) {
     const packagesInstalled = fs.existsSync(path.join(modulesDirectory, '.package-lock.json')) &&
         requiredPackages.every((name) => fs.existsSync(path.join(modulesDirectory, ...name.split('/'), 'package.json')));
 
-    if (!packagesInstalled) {
+    if (!packagesInstalled || isFrontendOutdated(root)) {
         console.log('[INFO] Installing SvelteKit frontend dependencies...');
         run('npm ci', { cwd: frontendDirectory, stdio: 'inherit' });
     }
 
     console.log('[INFO] Building the SvelteKit frontend for Express...');
     run('npm run build', { cwd: frontendDirectory, stdio: 'inherit' });
-    return assertFrontendBuild(root);
+    const outputDirectory = assertFrontendBuild(root);
+    const revision = getFrontendRevision(root);
+
+    if (revision) {
+        fs.writeFileSync(
+            path.join(outputDirectory, '.revision'),
+            revision
+        );
+    }
+
+    return outputDirectory;
 }
 
-module.exports = { assertFrontendBuild, assertFrontendWorkspace, ensureFrontendBuilt, sharePaths };
+module.exports = {
+    assertFrontendBuild,
+    assertFrontendWorkspace,
+    ensureFrontendBuilt,
+    isFrontendOutdated,
+    sharePaths
+};
