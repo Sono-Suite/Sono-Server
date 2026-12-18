@@ -1,7 +1,6 @@
 const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
-const { ensureFrontendBuilt } = require('./frontend-lifecycle');
 
 const { UPLOADS_DIR, ENGINES_POOL_DIR, LEVELS_POOL_DIR, SOURCE_DIR, TEMP_EXTRACT_DIR } = require('./config.js');
 const { hasPackageFiles, hasLevelConfigurations, cleanBuildTargets, getAvailableEngines } = require('./install-helpers.js');
@@ -29,13 +28,6 @@ const askQuestion = (query) => new Promise((resolve) => rl.question(query, resol
 const runSonoServer = async function () {
     console.log('\n[INFO] Launching the Sonolus Server');
 
-    try {
-        ensureFrontendBuilt();
-    } catch (frontendError) {
-        console.error('[ERROR] Could not prepare the SvelteKit frontend:', frontendError.message);
-        return;
-    }
-
     // 1. Close this temporary configuration readline instance right before handing over control
     rl.close();
 
@@ -45,7 +37,7 @@ const runSonoServer = async function () {
             const { spawn } = require('child_process');
 
             // Spawn the server index file using your exact inheritance layout
-            const serverProcess = spawn('node', ['index.js'], { stdio: 'inherit' });
+            const serverProcess = spawn('node', [path.join(__dirname, 'start.js')], { stdio: 'inherit' });
 
             serverProcess.on('close', (code) => {
                 console.log(`\n[INFO] Sonolus server exited with code ${code}.`);

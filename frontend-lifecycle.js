@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execSync } = require('child_process');
+const crypto = require('crypto');
 
 const sharePaths = new Set([
     'posts', 'playlists', 'levels', 'skins', 'backgrounds', 'effects',
@@ -24,25 +25,41 @@ function assertFrontendWorkspace(root = __dirname) {
     return frontendDirectory;
 }
 
+// Release archives do not necessarily contain Git history. Hash the frontend
+// build inputs so an update can invalidate a previous build in either case.
 function getFrontendRevision(root = __dirname) {
-    try {
-        return execSync(
-            'git log -1 --format=%H -- web/ src/ .cargo/ rust-toolchain rust-toolchain.toml',
-            {
-                cwd: root,
-                encoding: 'utf8',
-                stdio: ['ignore', 'pipe', 'ignore']
+    const frontendDirectory = path.join(root, 'web');
+    const hash = crypto.createHash('sha256');
+
+    function addFile(relativePath) {
+        const file = path.join(frontendDirectory, relativePath);
+        if (!fs.existsSync(file)) return;
+        const stat = fs.lstatSync(file);
+        if (stat.isDirectory()) {
+            for (const name of fs.readdirSync(file).sort()) {
+                addFile(path.join(relativePath, name));
             }
-        ).trim();
-    } catch {
-        return null;
+        } else if (stat.isFile()) {
+            hash.update(JSON.stringify([relativePath.split(path.sep).join('/'), stat.size]));
+            hash.update(fs.readFileSync(file));
+        }
     }
+
+    for (const file of ['package.json', 'package-lock.json', 'svelte.config.js',
+        'vite.config.ts', 'tsconfig.json', 'base-path.js', 'src', 'static',
+        'scripts', '.env', '.env.local', '.env.production', '.env.production.local']) {
+        addFile(file);
+    }
+
+    // These environment settings can affect the static output.
+    for (const name of Object.keys(process.env).filter(name => name.startsWith('VITE_') || name.startsWith('PUBLIC_') || name.startsWith('WEB_') || name === 'NODE_ENV').sort()) {
+        hash.update(JSON.stringify([name, process.env[name]]));
+    }
+    return hash.digest('hex');
 }
 
 function isFrontendOutdated(root = __dirname) {
     const revision = getFrontendRevision(root);
-
-    if (!revision) return false;
 
     const revisionFile = path.join(
         root, 'web', 'build', '.revision'
@@ -75,12 +92,23 @@ function ensureFrontendBuilt({ root = __dirname, run = execSync } = {}) {
     const frontendDirectory = assertFrontendWorkspace(root);
     const modulesDirectory = path.join(frontendDirectory, 'node_modules');
     const requiredPackages = ['@sveltejs/kit', '@sveltejs/adapter-static', 'svelte', 'vite'];
-    const packagesInstalled = fs.existsSync(path.join(modulesDirectory, '.package-lock.json')) &&
-        requiredPackages.every((name) => fs.existsSync(path.join(modulesDirectory, ...name.split('/'), 'package.json')));
+    const viteBinary = process.platform === 'win32' ? 'vite.cmd' : 'vite';
+    const dependencyFingerprint = crypto.createHash('sha256')
+        .update(fs.readFileSync(path.join(frontendDirectory, 'package.json')))
+        .update(fs.readFileSync(path.join(frontendDirectory, 'package-lock.json')))
+        .digest('hex');
+    const dependencyMarker = path.join(modulesDirectory, '.sono-dependencies');
 
-    if (!packagesInstalled || isFrontendOutdated(root)) {
+    const packagesInstalled = fs.existsSync(path.join(modulesDirectory, '.package-lock.json')) &&
+        fs.existsSync(path.join(modulesDirectory, '.bin', viteBinary)) &&
+        requiredPackages.every((name) => fs.existsSync(path.join(modulesDirectory, ...name.split('/'), 'package.json'))) &&
+        fs.existsSync(dependencyMarker) &&
+        fs.readFileSync(dependencyMarker, 'utf8') === dependencyFingerprint;
+
+    if (!packagesInstalled) {
         console.log('[INFO] Installing SvelteKit frontend dependencies...');
-        run('npm ci', { cwd: frontendDirectory, stdio: 'inherit' });
+        run('npm ci --include=dev --bin-links=true', { cwd: frontendDirectory, stdio: 'inherit' });
+        fs.writeFileSync(dependencyMarker, dependencyFingerprint);
     }
 
     console.log('[INFO] Building the SvelteKit frontend for Express...');
