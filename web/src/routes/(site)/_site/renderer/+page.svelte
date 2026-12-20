@@ -914,7 +914,7 @@
     <p class="max-w-3xl text-slate-600 dark:text-slate-300">
       Choose a level to preview or export. The built-in engine, skin, resources, and HUD are ready; files stay in your browser.
     </p>
-    <p class="m-0 text-sm text-slate-600 dark:text-slate-300"><a class="underline" href="https://nexint.ca/charts">Engine by Nexint</a></p>
+    <p class="m-0 text-sm text-slate-600 dark:text-slate-300"><a class="underline" href="https://nexint.ca/charts">Renderer by Nexint. Credit is required.</a></p>
 
     <div class="my-8 grid gap-4">
       <details class="rounded-xl border border-slate-300 p-4 dark:border-slate-700" open={Boolean((engineFile && engineFile !== bundledEngineFile) || updateStatus)}>
