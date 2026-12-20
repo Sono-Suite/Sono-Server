@@ -11,10 +11,12 @@ export const renderersession_effect_clip_bytes: (a: number, b: number, c: number
 export const renderersession_engine_configuration_json: (a: number) => [number, number, number, number];
 export const renderersession_evaluate_frame: (a: number, b: number, c: number, d: number, e: number) => [number, number];
 export const renderersession_frame_audio_events_json: (a: number) => [number, number, number, number];
+export const renderersession_frame_scheduled_life_changes_json: (a: number) => [number, number, number, number];
 export const renderersession_frame_summary_json: (a: number) => [number, number, number, number];
 export const renderersession_gpu_frame_json: (a: number) => [number, number, number, number];
 export const renderersession_load_engine: (a: number, b: number, c: number) => [number, number];
 export const renderersession_load_level: (a: number, b: number, c: number) => [number, number];
+export const renderersession_load_next_sekai_skin: (a: number, b: number, c: number) => [number, number];
 export const renderersession_load_presentation: (a: number, b: number, c: number) => [number, number];
 export const renderersession_load_resources: (a: number, b: number, c: number) => [number, number];
 export const renderersession_load_resources_with_skin_name: (a: number, b: number, c: number, d: number, e: number) => [number, number];

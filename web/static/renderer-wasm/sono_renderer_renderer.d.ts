@@ -13,10 +13,12 @@ export class RendererSession {
     engine_configuration_json(): string;
     evaluate_frame(frame_index: number, fps: number, width: number, height: number): void;
     frame_audio_events_json(): string;
+    frame_scheduled_life_changes_json(): string;
     frame_summary_json(): string;
     gpu_frame_json(): string;
     load_engine(bytes: Uint8Array): void;
     load_level(bytes: Uint8Array): void;
+    load_next_sekai_skin(bytes: Uint8Array): void;
     load_presentation(bytes: Uint8Array): void;
     load_resources(bytes: Uint8Array): void;
     load_resources_with_skin_name(bytes: Uint8Array, skin_name: string): void;
@@ -47,10 +49,12 @@ export interface InitOutput {
     readonly renderersession_engine_configuration_json: (a: number) => [number, number, number, number];
     readonly renderersession_evaluate_frame: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly renderersession_frame_audio_events_json: (a: number) => [number, number, number, number];
+    readonly renderersession_frame_scheduled_life_changes_json: (a: number) => [number, number, number, number];
     readonly renderersession_frame_summary_json: (a: number) => [number, number, number, number];
     readonly renderersession_gpu_frame_json: (a: number) => [number, number, number, number];
     readonly renderersession_load_engine: (a: number, b: number, c: number) => [number, number];
     readonly renderersession_load_level: (a: number, b: number, c: number) => [number, number];
+    readonly renderersession_load_next_sekai_skin: (a: number, b: number, c: number) => [number, number];
     readonly renderersession_load_presentation: (a: number, b: number, c: number) => [number, number];
     readonly renderersession_load_resources: (a: number, b: number, c: number) => [number, number];
     readonly renderersession_load_resources_with_skin_name: (a: number, b: number, c: number, d: number, e: number) => [number, number];
