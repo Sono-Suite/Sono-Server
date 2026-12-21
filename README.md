@@ -29,3 +29,9 @@ Node.js is required for this server.
 This code is under the [Nexint TOS](https://nexint.ca/tos)
 
 This code is proprietary and source available.
+
+## AI Disclosure
+
+Significant portions of Sono-Server were developed
+with AI assistance, including parts of the web
+interface and renderer integration.
