@@ -1,13 +1,25 @@
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
-const { SOURCE_DIR, TEMP_EXTRACT_DIR, ENGINES_POOL_DIR } = require('./config.js');
-const { debug } = require('./config.js');
+const { SOURCE_DIR, TEMP_EXTRACT_DIR, ENGINES_POOL_DIR, debug } = require('./config.js');
 const { ensureLocalized, findFileInDir } = require('./utils');
 
-function decompileAsset(resourceObj, targetFilename, targetFolder, lookupSourceDir) {
-    if (!resourceObj || !resourceObj.hash) return;
-    const hashName = resourceObj.hash;
+const categories = ['engines', 'levels', 'skins', 'backgrounds', 'effects', 'particles', 'playlists', 'posts', 'replays'];
+
+const isWithin = function (root, target) {
+    const relative = path.relative(path.resolve(root), path.resolve(target));
+    return relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep));
+}
+
+const getReference = function (value, fallback) {
+    if (value && typeof value === 'object') value = value.name || value.title || value.en;
+    if (value && typeof value === 'object') value = value.en;
+    return typeof value === 'string' && value.trim() ? value : fallback;
+}
+
+const decompileAsset = function (resourceObj, targetFilename, targetFolder, lookupSourceDir) {
+    const hashName = typeof resourceObj === 'string' ? resourceObj : resourceObj?.hash;
+    if (typeof hashName !== 'string' || !hashName || /[\\/:]/.test(hashName) || hashName === '.' || hashName === '..') return;
 
     const sourceAssetPath = findFileInDir(lookupSourceDir, hashName);
 
@@ -16,7 +28,7 @@ function decompileAsset(resourceObj, targetFilename, targetFolder, lookupSourceD
         let rawBuffer = fs.readFileSync(sourceAssetPath);
 
         if (rawBuffer.length > 2 && rawBuffer[0] === 0x1f && rawBuffer[1] === 0x8b) {
-            if (debug) console.log(`Decompressing file: ${hashName}`);
+            if (debug) console.log(`[INFO] Decompressing file: ${hashName}`);
             try {
                 rawBuffer = zlib.gunzipSync(rawBuffer);
             } catch (err) {
@@ -31,103 +43,52 @@ function decompileAsset(resourceObj, targetFilename, targetFolder, lookupSourceD
     }
 }
 
-function decompileAndWriteItem(rawObj, activeCategory, lookupSourceDir, prioritizedEngines = new Set()) {
-    let coreItem = rawObj.item || rawObj;
+const decompileAndWriteItem = function (rawObj, activeCategory, lookupSourceDir, prioritizedEngines = new Set()) {
+    if (!rawObj || typeof rawObj !== 'object' || !categories.includes(activeCategory)) return false;
+    const coreItem = { ...(rawObj.item || rawObj) };
 
-    // ?
-    // This code here does literally nothing
-    // it's literally just what AI generated
-    // useless code btw
-    /*
-    if (activeCategory === 'engines') {
-
-        const getRealFallback = (categoryName, baseline) => {
-            const lookPaths = [
-                path.join(SOURCE_DIR, categoryName),
-                path.join(process.cwd(), `${categoryName}_pool`),
-                TEMP_EXTRACT_DIR,
-                lookupSourceDir
-            ];
-
-            for (const targetPath of lookPaths) {
-                if (fs.existsSync(targetPath)) {
-                    try {
-                        const folders = fs.readdirSync(targetPath).filter(f => {
-                            const stats = fs.statSync(path.join(targetPath, f));
-                            // Skip system tracking meta structures or files
-                            return stats.isDirectory() && f !== 'sonolus' && f !== 'engines' && f !== 'levels';
-                        });
-                        if (folders.length > 0) return folders[0];
-                    } catch (e) { }
-                }
-            }
-            return baseline;
-        };
-
-        // Mutate the reference properties directly inside memory loops safely as strings
-        coreItem.skin = coreItem.skin || getRealFallback('skins', "ProSekaFaithful");
-        coreItem.background = coreItem.background || getRealFallback('backgrounds', "Nexint-V4-BG-min");
-        coreItem.effect = coreItem.effect || getRealFallback('effects', "coconut-next-sekai-1");
-        coreItem.particle = coreItem.particle || getRealFallback('particles', "NexintWaterMark");
-    }
-    */
-
-    // Make sure a title always exists
-    // This code should hopefully never run
     if (!coreItem.name && coreItem.title) {
         coreItem.name = typeof coreItem.title === 'string' ? coreItem.title : (coreItem.title.en || 'Next-RUSH-Item');
     }
 
-    // More safety checks
-    // This should not run.
-    if (!coreItem || !coreItem.name) return false;
+    if (typeof coreItem.name !== 'string' || !coreItem.name.trim() || /[\\/:*?"<>|\x00-\x1f]/.test(coreItem.name) || /^(\.|\.\.)$/.test(coreItem.name.trim()) || /[. ]$/.test(coreItem.name.trim())) return false;
 
-    // Sanitize the folder name to replace spaces with dashes
-    // Sanitize the folder name to replace spaces with dashes
     let sanitizedFolderName = coreItem.name.trim().replace(/\s+/g, '-');
     if (activeCategory === 'engines') {
         sanitizedFolderName = sanitizedFolderName.toLowerCase();
     }
     let targetFolder = path.join(SOURCE_DIR, activeCategory, sanitizedFolderName);
 
-    // ✅ FIXED CONFLICT RESOLUTION GATE
     if (fs.existsSync(targetFolder)) {
         try {
             const existingItemPath = path.join(targetFolder, 'item.json');
             if (fs.existsSync(existingItemPath)) {
                 const existingItem = JSON.parse(fs.readFileSync(existingItemPath, 'utf8'));
 
-                // Ensure authors or subtitles are localized strings before direct comparisons
-                const oldAuthor = typeof existingItem.author === 'object' ? (existingItem.author.en || '') : existingItem.author;
-                const newAuthor = typeof coreItem.author === 'object' ? (coreItem.author.en || '') : coreItem.author;
+                const oldAuthor = existingItem.author && typeof existingItem.author === 'object' ? (existingItem.author.en || '') : existingItem.author;
+                const newAuthor = coreItem.author && typeof coreItem.author === 'object' ? (coreItem.author.en || '') : coreItem.author;
 
                 if (oldAuthor !== newAuthor) {
                     if (debug) console.log(`[WARN] Naming conflict detected for "${sanitizedFolderName}". Resolving Suffix...`);
 
-                    const suffix = coreItem.version ? `v${coreItem.version}` : Math.random().toString(36).substring(2, 6);
+                    const suffix = Number.isInteger(coreItem.version) ? `v${coreItem.version}` : Math.random().toString(36).substring(2, 6);
                     sanitizedFolderName = `${sanitizedFolderName}-${suffix}`;
                     targetFolder = path.join(SOURCE_DIR, activeCategory, sanitizedFolderName);
                 }
             }
-        } catch (e) { }
+        } catch (err) { if (debug) console.warn(`[WARN] ${err.message}`); }
     }
 
-    // Load the engines in the engine pool first.
-    if (activeCategory === 'engines' && !lookupSourceDir.toLowerCase().includes(ENGINES_POOL_DIR.toLowerCase())) {
-        // Safe check matching base or suffixed lower case strings
+    if (activeCategory === 'engines' && !isWithin(ENGINES_POOL_DIR, lookupSourceDir)) {
+
         if (prioritizedEngines.has(sanitizedFolderName.toLowerCase()) || prioritizedEngines.has(coreItem.name.trim().replace(/\s+/g, '-').toLowerCase())) {
             if (debug) console.log(`[INFO] Prioritizing ${ENGINES_POOL_DIR}: ${sanitizedFolderName}`);
 
-            if (fs.existsSync(targetFolder)) {
-                try { fs.rmSync(targetFolder, { recursive: true, force: true }); } catch (cleanupErr) { }
-            }
             return false;
         }
     }
     fs.mkdirSync(targetFolder, { recursive: true });
 
-    // Configure the correct version
-    // uhhh what
     let correctVersion = 4;
     if (['backgrounds', 'playlists', 'posts', 'replays'].includes(activeCategory)) {
         correctVersion = 2;
@@ -139,41 +100,36 @@ function decompileAndWriteItem(rawObj, activeCategory, lookupSourceDir, prioriti
         correctVersion = 1;
     }
 
-    // Declare the path of the skins, backgrounds, effects, particles, etc
     const compiledSkinsPath = path.join(SOURCE_DIR, 'skins');
     const compiledBgPath = path.join(SOURCE_DIR, 'backgrounds');
     const compiledEffectsPath = path.join(SOURCE_DIR, 'effects');
     const compiledParticlesPath = path.join(SOURCE_DIR, 'particles');
 
-    const getFallbackFolder = (dirPath, explicitDefault) => {
+    const getFallbackFolder = function (dirPath, explicitDefault) {
         if (fs.existsSync(dirPath)) {
-            const folders = fs.readdirSync(dirPath);
-            // Grab the first available string element from your real compiled folder arrays
+            const folders = fs.readdirSync(dirPath, { withFileTypes: true }).filter(item => item.isDirectory()).map(item => item.name);
+
             if (folders.length > 0) return folders[0];
         }
         return explicitDefault;
     };
 
-    // Fallback folders
     const fallbackSkin = getFallbackFolder(compiledSkinsPath, "ProSekaFaithful");
     const fallbackBackground = getFallbackFolder(compiledBgPath, "Nexint-V4-BG-min");
     const fallbackEffect = getFallbackFolder(compiledEffectsPath, "sekai_q");
     const fallbackParticle = getFallbackFolder(compiledParticlesPath, "NexintWaterMark");
 
-    // Extract property references by scanning nested API objects first, then flat strings
-    const skinValue = (typeof coreItem.skin === 'object' && coreItem.skin !== null) ? (coreItem.skin.name || coreItem.skin.title) : (coreItem.skin || coreItem.skin_name || fallbackSkin);
-    const bgValue = (typeof coreItem.background === 'object' && coreItem.background !== null) ? (coreItem.background.name || coreItem.background.title) : (coreItem.background || coreItem.background_name || fallbackBackground);
-    const effectValue = (typeof coreItem.effect === 'object' && coreItem.effect !== null) ? (coreItem.effect.name || coreItem.effect.title) : (coreItem.effect || coreItem.effect_name || fallbackEffect);
-    const particleValue = (typeof coreItem.particle === 'object' && coreItem.particle !== null) ? (coreItem.particle.name || coreItem.particle.title) : (coreItem.particle || coreItem.particle_name || fallbackParticle);
+    const skinValue = getReference(coreItem.skin, getReference(coreItem.skin_name, fallbackSkin));
+    const bgValue = getReference(coreItem.background, getReference(coreItem.background_name, fallbackBackground));
+    const effectValue = getReference(coreItem.effect, getReference(coreItem.effect_name, fallbackEffect));
+    const particleValue = getReference(coreItem.particle, getReference(coreItem.particle_name, fallbackParticle));
 
-    // Sanitize references (replace spaces with dashes)
     const sanitizedSkin = skinValue.trim().replace(/\s+/g, '-');
     const sanitizedBackground = bgValue.trim().replace(/\s+/g, '-');
     const sanitizedEffect = effectValue.trim().replace(/\s+/g, '-');
     const sanitizedParticle = particleValue.trim().replace(/\s+/g, '-');
-    const sanitizedEngineReference = (coreItem.engine || "Next-RUSH").trim().replace(/\s+/g, '-').toLowerCase();
+    const sanitizedEngineReference = getReference(coreItem.engine, "Next-RUSH").trim().replace(/\s+/g, '-').toLowerCase();
 
-    // Safe Tag Formatting Loop to ensure string titles are mapped to { en: "title" } localization objects
     let localizedTags = [];
     if (Array.isArray(coreItem.tags)) {
         localizedTags = coreItem.tags.map(tag => {
@@ -185,7 +141,6 @@ function decompileAndWriteItem(rawObj, activeCategory, lookupSourceDir, prioriti
         });
     }
 
-    // Compile everything together into a cleaned item
     const cleanedItem = {
         version: coreItem.version || correctVersion,
         title: ensureLocalized(coreItem.title),
@@ -196,14 +151,13 @@ function decompileAndWriteItem(rawObj, activeCategory, lookupSourceDir, prioriti
         tags: localizedTags
     };
 
-    // Inject more data in the case of engines, levels, etc
     if (activeCategory === 'engines') {
         cleanedItem.skin = sanitizedSkin;
         cleanedItem.background = sanitizedBackground;
         cleanedItem.effect = sanitizedEffect;
         cleanedItem.particle = sanitizedParticle;
     } else if (activeCategory === 'levels') {
-        cleanedItem.rating = coreItem.rating || 0;
+        cleanedItem.rating = coreItem.rating ?? 0;
         cleanedItem.engine = sanitizedEngineReference;
         cleanedItem.useSkin = { useDefault: true, item: "" };
         cleanedItem.useBackground = { useDefault: true, item: "" };
@@ -216,11 +170,11 @@ function decompileAndWriteItem(rawObj, activeCategory, lookupSourceDir, prioriti
         JSON.stringify(cleanedItem, null, 4),
         'utf8'
     );
-    if (debug) console.log(`[INFO] Created directory for [${activeCategory.toUpperCase()}]: ${sanitizedFolderName} (Forced Version ${correctVersion})`);
+    if (debug) console.log(`[INFO] Created directory for [${activeCategory.toUpperCase()}]: ${sanitizedFolderName} (Version ${cleanedItem.version})`);
 
     switch (activeCategory) {
         case 'engines':
-            if (lookupSourceDir.toLowerCase().includes('engines_pool')) {
+            if (isWithin(ENGINES_POOL_DIR, lookupSourceDir)) {
                 if (debug) console.log(`[INFO] Mapping engine: ${coreItem.name}`);
 
                 decompileAsset({ hash: 'thumbnail.png' }, 'thumbnail.png', targetFolder, lookupSourceDir);
@@ -238,7 +192,7 @@ function decompileAndWriteItem(rawObj, activeCategory, lookupSourceDir, prioriti
 
                 if (debug) console.log(`[INFO] Successfully mapped engine: ${coreItem.name}`);
             } else {
-                // 📦 HANDLING UPLOAD ARCHIVES & NESTED API LIST ENGINES
+
                 const thumbObj = coreItem.thumbnail || (coreItem.skin && coreItem.skin.thumbnail) || { hash: 'thumbnail' };
                 const dataObj = coreItem.data || { hash: 'data' };
                 const configObj = coreItem.configuration || { hash: 'configuration' };
@@ -258,21 +212,6 @@ function decompileAndWriteItem(rawObj, activeCategory, lookupSourceDir, prioriti
                 decompileAsset(tutorialObj, 'tutorialData.json', targetFolder, lookupSourceDir);
                 if (coreItem.rom) decompileAsset(coreItem.rom, 'rom.bin', targetFolder, lookupSourceDir);
 
-                // ✅ THE FIX: Force the written file to update its internal skin mapping property 
-                // if it's an upload archive pulling a ghost "ProSekaFaithful" file reference.
-                try {
-                    const writtenManifestPath = path.join(targetFolder, 'item.json');
-                    if (fs.existsSync(writtenManifestPath)) {
-                        const existingManifest = JSON.parse(fs.readFileSync(writtenManifestPath, 'utf8'));
-                        existingManifest.skin = sanitizedSkin;
-                        existingManifest.background = sanitizedBackground;
-                        existingManifest.effect = sanitizedEffect;
-                        existingManifest.particle = sanitizedParticle;
-                        fs.writeFileSync(writtenManifestPath, JSON.stringify(existingManifest, null, 4), 'utf8');
-                    }
-                } catch (jsonOverrideErr) {
-                    console.error(`[ERROR] Failed to force override upload engine parameters:`, jsonOverrideErr.message);
-                }
             }
             break;
 
@@ -287,7 +226,6 @@ function decompileAndWriteItem(rawObj, activeCategory, lookupSourceDir, prioriti
             decompileAsset(coreItem.image, 'image.png', targetFolder, lookupSourceDir);
             decompileAsset(coreItem.data, 'data.json', targetFolder, lookupSourceDir);
 
-            // ✅ FIX: Only attempt to pull configuration if the source file explicitly includes it
             if (coreItem.configuration) {
                 decompileAsset(coreItem.configuration, 'configuration.json', targetFolder, lookupSourceDir);
             }
@@ -313,15 +251,14 @@ function decompileAndWriteItem(rawObj, activeCategory, lookupSourceDir, prioriti
                 decompileAsset({ hash: 'music.mp3' }, 'bgm.mp3', targetFolder, lookupSourceDir);
 
                 if (fs.existsSync(path.join(lookupSourceDir, 'level.json.gz'))) {
-                    // level.json.gz
+
                     decompileAsset({ hash: 'level.json.gz' }, 'dataData.json', targetFolder, lookupSourceDir);
                     decompileAsset({ hash: 'level.json.gz' }, 'data.json', targetFolder, lookupSourceDir);
                 } else {
-                    // compatibility
+
                     decompileAsset({ hash: 'level.data' }, 'dataData.json', targetFolder, lookupSourceDir);
                     decompileAsset({ hash: 'level.data' }, 'data.json', targetFolder, lookupSourceDir);
                 }
-
 
                 if (fs.existsSync(path.join(lookupSourceDir, 'music_pre.mp3'))) {
                     decompileAsset({ hash: 'music_pre.mp3' }, 'previewData.json', targetFolder, lookupSourceDir);
@@ -346,23 +283,21 @@ function decompileAndWriteItem(rawObj, activeCategory, lookupSourceDir, prioriti
             break;
     }
 
-    // ✅ FIX 3: Track the deduplication cache key using the clean sanitized value
-    if (lookupSourceDir.toLowerCase().includes('engines_pool') && activeCategory === 'engines') {
+    if (isWithin(ENGINES_POOL_DIR, lookupSourceDir) && activeCategory === 'engines') {
         prioritizedEngines.add(sanitizedFolderName.toLowerCase());
     }
 
     return true;
 }
 
-function processExtractedFiles(currentDir, currentCategory, lookupSourceDir, prioritizedEngines = new Set()) {
+const processExtractedFiles = function (currentDir, currentCategory, lookupSourceDir, prioritizedEngines = new Set()) {
     if (!fs.existsSync(currentDir)) return false;
-    const files = fs.readdirSync(currentDir);
+    const files = fs.readdirSync(currentDir, { withFileTypes: true });
     let processedAny = false;
 
     let activeCategory = currentCategory;
     const dirLower = currentDir.toLowerCase();
 
-    const categories = ['engines', 'levels', 'skins', 'backgrounds', 'effects', 'particles', 'playlists', 'posts', 'replays'];
     for (const cat of categories) {
         if (dirLower.endsWith(cat) || dirLower.includes(path.sep + cat + path.sep) || dirLower.endsWith(path.sep + cat)) {
             activeCategory = cat;
@@ -370,19 +305,18 @@ function processExtractedFiles(currentDir, currentCategory, lookupSourceDir, pri
         }
     }
 
-    files.forEach(file => {
+    files.forEach(entry => {
+        if (!entry.isDirectory() && !entry.isFile()) return;
+        const file = entry.name;
         const filePath = path.join(currentDir, file);
-        if (fs.statSync(filePath).isDirectory()) {
+        if (entry.isDirectory()) {
             const childResult = processExtractedFiles(filePath, activeCategory, lookupSourceDir, prioritizedEngines);
             if (childResult) processedAny = true;
         } else {
-            // HASH EXCLUSION: Opens parsing rules for raw level assets inside levels_pool directory trees
-            if (file.length === 40 && !lookupSourceDir.toLowerCase().includes('engines_pool')) return;
 
-            // SAFE TARGETED ROOT SKIPPER: 
-            // We ONLY skip loose root files if we are actively scanning the unzipped TEMP archive directory.
-            // This leaves your engines_pool and levels_pool roots perfectly untouched!
-            if (lookupSourceDir.toLowerCase().includes(TEMP_EXTRACT_DIR.toLowerCase())) {
+            if (file.length === 40 && !isWithin(ENGINES_POOL_DIR, lookupSourceDir)) return;
+
+            if (isWithin(TEMP_EXTRACT_DIR, lookupSourceDir)) {
                 if (path.resolve(currentDir) == path.resolve(lookupSourceDir, "sonolus")) {
                     if (file === 'info' || file === 'package') return;
                 }
@@ -418,10 +352,10 @@ function processExtractedFiles(currentDir, currentCategory, lookupSourceDir, pri
                         } else if (parsedData.item || parsedData.sections || parsedData.name || parsedData.title) {
                             let routedCategory = activeCategory;
 
-                            if (lookupSourceDir.toLowerCase().includes('engines_pool')) {
+                            if (isWithin(ENGINES_POOL_DIR, lookupSourceDir)) {
                                 routedCategory = 'engines';
                             }
-                            // OVERRIDE HANDLER: Forces flat track elements into levels category routing bucket
+
                             else if (lookupSourceDir.toLowerCase().includes('levels_pool')) {
                                 routedCategory = 'levels';
                             }
@@ -432,7 +366,7 @@ function processExtractedFiles(currentDir, currentCategory, lookupSourceDir, pri
                         }
                     }
                 }
-            } catch (e) { }
+            } catch (err) { if (debug) console.warn(`[WARN] ${err.message}`); }
         }
     });
     return processedAny;

@@ -174,7 +174,7 @@ const modifyLevel = async function () {
             currentMeta.title = parsed.title || currentMeta.title;
             currentMeta.artist = parsed.artists || '';
             currentMeta.author = parsed.author || '';
-            currentMeta.rating = String(parsed.rating || '31');
+            currentMeta.rating = String(parsed.rating || '0');
             currentMeta.engine = parsed.engine || currentMeta.engine;
         } catch (e) { }
     }

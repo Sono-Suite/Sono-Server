@@ -1,61 +1,72 @@
 const fs = require('fs');
 const path = require('path');
 
-function hasPackageFiles(dirPath) {
-    if (!fs.existsSync(dirPath)) return false;
+// Checks for installable packages
+const hasPackageFiles = function (dirPath) {
     try {
-        const files = fs.readdirSync(dirPath);
+        if (!fs.existsSync(dirPath)) return false;
+
+        const files = fs.readdirSync(dirPath, { withFileTypes: true });
+
         return files.some(file => {
-            const ext = path.extname(file).toLowerCase();
+            if (!file.isFile()) return false;
+
+            const ext = path.extname(file.name).toLowerCase();
             return ext === '.scp' || ext === '.zip';
         });
-    } catch (e) {
+    } catch (err) {
         return false;
     }
 }
 
-function hasLevelConfigurations(dirPath) {
-    if (!fs.existsSync(dirPath)) return false;
+// Checks for existing level configurations
+const hasLevelConfigurations = function (dirPath) {
     try {
-        const items = fs.readdirSync(dirPath);
+        if (!fs.existsSync(dirPath)) return false;
+
+        const items = fs.readdirSync(dirPath, { withFileTypes: true });
+
         for (const item of items) {
-            const fullSubPath = path.join(dirPath, item);
-            if (fs.statSync(fullSubPath).isDirectory()) {
-                if (fs.existsSync(path.join(fullSubPath, 'item.json'))) {
-                    return true; 
-                }
-            }
+            if (!item.isDirectory()) continue;
+
+            const manifestPath = path.join(dirPath, item.name, 'item.json');
+
+            if (fs.existsSync(manifestPath)) return true;
         }
+
         return false;
-    } catch (e) {
+    } catch (err) {
         return false;
     }
 }
 
-function cleanBuildTargets(SOURCE_DIR, TEMP_EXTRACT_DIR, packPath) {
+// Removes generated build directories
+const cleanBuildTargets = function (SOURCE_DIR, TEMP_EXTRACT_DIR, packPath) {
     const pathsToClear = [SOURCE_DIR, TEMP_EXTRACT_DIR, packPath];
-    pathsToClear.forEach(dirPath => {
-        if (fs.existsSync(dirPath)) {
-            try {
-                fs.rmSync(dirPath, { recursive: true, force: true });
-                console.log(`✅ Scrubbed built directory footprint: ${path.basename(dirPath)}`);
-            } catch (e) {
-                console.error(`⚠️ Failed to remove folder ${dirPath}:`, e.message);
-            }
+
+    for (const dirPath of pathsToClear) {
+        if (!dirPath) continue;
+
+        try {
+            if (!fs.existsSync(dirPath)) continue;
+
+            fs.rmSync(dirPath, { recursive: true, force: true });
+            console.log(`[INFO] Removed build directory: ${path.basename(dirPath)}`);
+        } catch (err) {
+            console.error(`[ERROR] Failed removing ${dirPath}:`, err.message);
         }
-    });
+    }
 }
 
-/**
- * NEW HELPER: Dynamically lists folder slugs sitting inside the engines pool
- */
-function getAvailableEngines(ENGINES_POOL_DIR) {
-    if (!fs.existsSync(ENGINES_POOL_DIR)) return [];
+// Retrieves available gameplay engines
+const getAvailableEngines = function (ENGINES_POOL_DIR) {
     try {
-        return fs.readdirSync(ENGINES_POOL_DIR).filter(item => 
-            fs.statSync(path.join(ENGINES_POOL_DIR, item)).isDirectory()
-        );
-    } catch (e) {
+        if (!fs.existsSync(ENGINES_POOL_DIR)) return [];
+
+        return fs.readdirSync(ENGINES_POOL_DIR, { withFileTypes: true })
+            .filter(item => item.isDirectory())
+            .map(item => item.name);
+    } catch (err) {
         return [];
     }
 }

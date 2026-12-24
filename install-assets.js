@@ -1,99 +1,106 @@
 const fs = require('fs');
 const path = require('path');
-const sharp = require('sharp'); // For image transcoding (WebP -> PNG)
+const sharp = require('sharp');
 const ffmpeg = require('fluent-ffmpeg');
 const ffmpegStatic = require('ffmpeg-static');
 
-// Link fluent-ffmpeg to the automatically bundled static binaries
 ffmpeg.setFfmpegPath(ffmpegStatic);
 
-/**
- * Advanced file handler that processes, converts, and renames loose chart assets on the fly
- */
-async function processAndLinkAsset(sourceInput, targetFolder, destinationName) {
+// Processes and links chart assets
+const processAndLinkAsset = async function (sourceInput, targetFolder, destinationName) {
     const cleanedPath = sourceInput.trim().replace(/^["']|["']$/g, '');
-    if (!fs.existsSync(cleanedPath)) {
-        console.error(`❌ Error: Source file path does not exist: ${cleanedPath}`);
+
+    if (!cleanedPath || !fs.existsSync(cleanedPath)) {
+        console.error(`[ERROR] Source file does not exist: ${cleanedPath}`);
         return false;
     }
 
     const inputExt = path.extname(cleanedPath).toLowerCase();
     const targetPath = path.join(targetFolder, destinationName);
 
-    // 🖼️ CASE A: IMAGE PROCESSING (Targeting jacket.png)
-    if (destinationName === 'jacket.png') {
-        try {
+    try {
+        // Prevent copying a file onto itself
+        if (path.resolve(cleanedPath) === path.resolve(targetPath)) {
+            console.log(`[INFO] Asset already exists: ${destinationName}`);
+            return true;
+        }
+
+        // Image processing
+        if (destinationName === 'jacket.png') {
             if (inputExt === '.png') {
                 fs.copyFileSync(cleanedPath, targetPath);
-                console.log(`✅ Linked raw image asset straight into place.`);
             } else {
-                console.log(`🗜️  Converting image format [${inputExt}] safely to optimized PNG via sharp...`);
+                console.log(`[INFO] Converting ${inputExt} to PNG...`);
                 await sharp(cleanedPath).png().toFile(targetPath);
-                console.log(`✅ Transcoded artwork successfully -> jacket.png`);
             }
-            return true;
-        } catch (imgErr) {
-            console.error(`❌ Image conversion engine tracking error:`, imgErr.message);
-            return false;
-        }
-    }
 
-    // 🎵 CASE B: AUDIO PROCESSING (Targeting music.mp3 or music_pre.mp3)
-    if (destinationName === 'music.mp3' || destinationName === 'music_pre.mp3') {
-        if (inputExt === '.mp3') {
+            console.log(`[INFO] Successfully linked ${destinationName}`);
+            return true;
+        }
+
+        // Audio processing
+        if (destinationName === 'music.mp3' || destinationName === 'music_pre.mp3') {
+            if (inputExt === '.mp3') {
+                fs.copyFileSync(cleanedPath, targetPath);
+                console.log(`[INFO] Successfully linked ${destinationName}`);
+                return true;
+            }
+
+            console.log(`[INFO] Converting ${inputExt} to MP3...`);
+
+            await new Promise((resolve, reject) => {
+                ffmpeg(cleanedPath)
+                    .toFormat('mp3')
+                    .audioBitrate('192k')
+                    .on('end', resolve)
+                    .on('error', reject)
+                    .save(targetPath);
+            });
+
+            console.log(`[INFO] Successfully linked ${destinationName}`);
+            return true;
+        }
+
+        // Chart data processing
+        if (destinationName === 'level.data') {
             fs.copyFileSync(cleanedPath, targetPath);
-            console.log(`✅ Linked raw MP3 track asset straight into place.`);
+            console.log(`[INFO] Successfully linked ${destinationName}`);
             return true;
         }
 
-        console.log(`🎚️  Transcoding raw input audio [${inputExt}] to high-quality standard MP3 via FFmpeg...`);
-        return new Promise((resolve) => {
-            ffmpeg(cleanedPath)
-                .toFormat('mp3')
-                .audioBitrate('192k') // High-fidelity audio constraint standard for custom charting
-                .on('end', () => {
-                    console.log(`✅ Transcoded audio successfully -> ${destinationName}`);
-                    resolve(true);
-                })
-                .on('error', (err) => {
-                    console.error(`❌ FFmpeg transcode stream crashed:`, err.message);
-                    resolve(false);
-                })
-                .save(targetPath);
-        });
+        console.error(`[ERROR] Unsupported asset: ${destinationName}`);
+        return false;
+    } catch (err) {
+        console.error(`[ERROR] Failed processing ${destinationName}:`, err.message);
+        return false;
     }
-
-    // 📊 CASE C: DATA PAYLOAD PROCESSING (Targeting level.data)
-    if (destinationName === 'level.data') {
-        fs.copyFileSync(cleanedPath, targetPath);
-        console.log(`✅ Linked chart data node mapping payload -> level.data`);
-        return true;
-    }
-
-    return false;
 }
 
-function writeLevelManifest(targetSongFolder, title, artist, author, rating, preferredEngine = "Next-RUSH") {
-    const levelJsonReference = {
-        version: 1,
-        title: title.trim() || "Unknown",
-        rating: parseInt(rating.trim(), 10) || 31,
-        author: author.trim() || "Unknown#1000",
-        artists: artist.trim() || "Unknown",
-        engine: preferredEngine
-    };
-
+// Generates the level metadata
+const writeLevelManifest = function (targetSongFolder, title, artist, author, rating, preferredEngine = "Next-RUSH") {
     try {
+        const parsedRating = parseInt(String(rating ?? "").trim(), 10);
+
+        const levelJsonReference = {
+            version: 1,
+            title: String(title ?? "").trim() || "Unknown",
+            rating: Number.isNaN(parsedRating) ? 0 : parsedRating,
+            author: String(author ?? "").trim() || "Unknown#1000",
+            artists: String(artist ?? "").trim() || "Unknown",
+            engine: preferredEngine
+        };
+
         const metadataOutputPath = path.join(targetSongFolder, 'item.json');
+
         fs.writeFileSync(metadataOutputPath, JSON.stringify(levelJsonReference, null, 4), 'utf8');
         return true;
-    } catch (writeError) {
-        console.error('❌ Failed writing metadata JSON structural asset:', writeError.message);
+    } catch (err) {
+        console.error('[ERROR] Failed writing level metadata:', err.message);
         return false;
     }
 }
 
 module.exports = {
-    processAndLinkAsset, // Export upgraded processing layer wrapper
+    processAndLinkAsset,
     writeLevelManifest
 };

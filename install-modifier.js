@@ -3,105 +3,189 @@ const path = require('path');
 const { writeLevelManifest, processAndLinkAsset } = require('./install-assets');
 const { getAvailableEngines } = require('./install-helpers');
 
-async function handleLevelModification(LEVELS_POOL_DIR, ENGINES_POOL_DIR, askQuestion) {
-    if (!fs.existsSync(LEVELS_POOL_DIR)) {
-        console.error('❌ Error: No levels pool folder exists yet to modify.');
-        return false;
-    }
-
-    const songDirs = fs.readdirSync(LEVELS_POOL_DIR).filter(item => 
-        fs.statSync(path.join(LEVELS_POOL_DIR, item)).isDirectory()
-    );
-
-    if (songDirs.length === 0) {
-        console.error('❌ Error: There are no existing level subfolders inside your levels pool folder.');
-        return false;
-    }
-
-    console.log('\n📋 Existing Levels Available for Modification:');
-    songDirs.forEach((dir, i) => console.log(`  [${i + 1}] ${dir}`));
-
-    const selectionInput = await askQuestion('\n🎯 Enter the number of the level you wish to modify:\n> ');
-    const index = parseInt(selectionInput.trim(), 10) - 1;
-
-    if (isNaN(index) || index < 0 || index >= songDirs.length) {
-        console.error('❌ Error: Invalid selection choice.');
-        return false;
-    }
-
-    const targetSongSlug = songDirs[index];
-    const targetSongFolder = path.join(LEVELS_POOL_DIR, targetSongSlug);
-    const manifestPath = path.join(targetSongFolder, 'item.json');
-
-    let currentMeta = { title: targetSongSlug, artist: '', author: '', rating: '31', engine: 'Next-RUSH' };
-    if (fs.existsSync(manifestPath)) {
-        try {
-            const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-            currentMeta.title = parsed.title || currentMeta.title;
-            currentMeta.artist = parsed.artists || '';
-            currentMeta.author = parsed.author || '';
-            currentMeta.rating = String(parsed.rating || '31');
-            currentMeta.engine = parsed.engine || currentMeta.engine;
-        } catch (e) {}
-    }
-
-    console.log(`\n✏️  [Part A]: Modifying Level Metadata: [${targetSongSlug}] (Press Enter to keep current values)`);
-    const newTitle = await askQuestion(`🎵 New Title [Current: "${currentMeta.title}"]:\n> `);
-    const newArtist = await askQuestion(`🎤 New Artist [Current: "${currentMeta.artist}"]:\n> `);
-    const newAuthor = await askQuestion(`✍️  New Author [Current: "${currentMeta.author}"]:\n> `);
-    const newRating = await askQuestion(`📊 New Difficulty Rating [Current: "${currentMeta.rating}"]:\n> `);
-
-    let selectedEngine = currentMeta.engine;
-    const engines = getAvailableEngines(ENGINES_POOL_DIR);
-    if (engines.length > 0) {
-        console.log(`\n⚙️  Available Gameplay Engines [Current Bind: "${currentMeta.engine}"]:`);
-        engines.forEach((eng, idx) => console.log(`  [${idx + 1}] ${eng}`));
-        const engInput = await askQuestion(`👉 Enter an engine number to switch, or press Enter to keep current:\n> `);
-        const engIdx = parseInt(engInput.trim(), 10) - 1;
-        if (!isNaN(engIdx) && engIdx >= 0 && engIdx < engines.length) {
-            selectedEngine = engines[engIdx];
+// Modifies an existing level
+const handleLevelModification = async function (LEVELS_POOL_DIR, ENGINES_POOL_DIR, askQuestion) {
+    try {
+        if (!fs.existsSync(LEVELS_POOL_DIR)) {
+            console.error('[ERROR] No levels pool directory exists.');
+            return false;
         }
-    }
 
-    const updatedTitle = newTitle.trim() || currentMeta.title;
-    const updatedArtist = newArtist.trim() || currentMeta.artist;
-    const updatedAuthor = newAuthor.trim() || currentMeta.author;
-    const updatedRating = newRating.trim() || currentMeta.rating;
+        const songDirs = fs.readdirSync(LEVELS_POOL_DIR, { withFileTypes: true })
+            .filter(item => item.isDirectory())
+            .map(item => item.name);
 
-    writeLevelManifest(targetSongFolder, updatedTitle, updatedArtist, updatedAuthor, updatedRating, selectedEngine);
+        if (songDirs.length === 0) {
+            console.error('[ERROR] No existing levels are available for modification.');
+            return false;
+        }
 
-    console.log('\n📦 [Part B]: Modifying Loose Core Assets (Drag any file variant to replace/convert, press Enter to skip)');
-    
-    const jacketInput = await askQuestion('🖼️  New Jacket/Cover Artwork (.png, .webp, .jpg):\n> ');
-    if (jacketInput.trim() !== '') await processAndLinkAsset(jacketInput, targetSongFolder, 'jacket.png');
+        console.log('\n[INFO] Existing levels:');
+        songDirs.forEach((dir, i) => console.log(`  [${i + 1}] ${dir}`));
 
-    const musicInput = await askQuestion('🎵 New Audio Track (.mp3, .wav, .ogg, .m4a):\n> ');
-    if (musicInput.trim() !== '') await processAndLinkAsset(musicInput, targetSongFolder, 'music.mp3');
+        const selectionInput = await askQuestion('\nSelect a level to modify:\n> ');
+        const index = Number(selectionInput.trim()) - 1;
 
-    const chartInput = await askQuestion('📊 New Chart Data File (.data / .json.gz):\n> ');
-    if (chartInput.trim() !== '') await processAndLinkAsset(chartInput, targetSongFolder, 'level.data');
+        if (!Number.isInteger(index) || index < 0 || index >= songDirs.length) {
+            console.error('[ERROR] Invalid level selection.');
+            return false;
+        }
 
-    const previewInput = await askQuestion('⏭️  New Optional Audio Preview Track (.mp3, .wav, .ogg):\n> ');
-    if (previewInput.trim() !== '') await processAndLinkAsset(previewInput, targetSongFolder, 'music_pre.mp3');
+        const targetSongSlug = songDirs[index];
+        const targetSongFolder = path.join(LEVELS_POOL_DIR, targetSongSlug);
+        const manifestPath = path.join(targetSongFolder, 'item.json');
 
-    const newSongSlug = updatedTitle
-        .trim()
-        .replace(/[\[\](){}\uff08\uff09\u3010\u3011]/g, '')
-        .replace(/[^a-zA-Z0-9-_]+/g, '-')
-        .replace(/-+/g, '-')
-        .replace(/^-|-$/g, '');
-    if (newSongSlug !== targetSongSlug) {
+        // Load existing metadata
+        const currentMeta = {
+            title: targetSongSlug,
+            artist: '',
+            author: '',
+            rating: '0',
+            engine: 'Next-RUSH'
+        };
+
+        if (fs.existsSync(manifestPath)) {
+            try {
+                const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+
+                currentMeta.title = parsed.title || currentMeta.title;
+                currentMeta.artist = parsed.artists || '';
+                currentMeta.author = parsed.author || '';
+                currentMeta.rating = String(parsed.rating ?? 0);
+                currentMeta.engine = parsed.engine || currentMeta.engine;
+            } catch (err) {
+                console.error('[ERROR] Failed reading level metadata:', err.message);
+                return false;
+            }
+        }
+
+        // Modify level metadata
+        console.log(`\n[INFO] Modifying level metadata: ${targetSongSlug}`);
+        console.log('Press Enter to keep the current value.');
+
+        const newTitle = await askQuestion(`Title [Current: "${currentMeta.title}"]:\n> `);
+        const newArtist = await askQuestion(`Artist [Current: "${currentMeta.artist}"]:\n> `);
+        const newAuthor = await askQuestion(`Author [Current: "${currentMeta.author}"]:\n> `);
+        const newRating = await askQuestion(`Difficulty Rating [Current: "${currentMeta.rating}"]:\n> `);
+
+        // Select gameplay engine
+        let selectedEngine = currentMeta.engine;
+        const engines = getAvailableEngines(ENGINES_POOL_DIR);
+
+        if (engines.length > 0) {
+            console.log(`\n[INFO] Available gameplay engines [Current: "${currentMeta.engine}"]:`);
+            engines.forEach((eng, idx) => console.log(`  [${idx + 1}] ${eng}`));
+
+            const engInput = await askQuestion('Select an engine, or press Enter to keep the current engine:\n> ');
+
+            if (engInput.trim() !== '') {
+                const engIdx = Number(engInput.trim()) - 1;
+
+                if (!Number.isInteger(engIdx) || engIdx < 0 || engIdx >= engines.length) {
+                    console.error('[ERROR] Invalid engine selection.');
+                    return false;
+                }
+
+                selectedEngine = engines[engIdx];
+            }
+        }
+
+        const updatedTitle = newTitle.trim() || currentMeta.title;
+        const updatedArtist = newArtist.trim() || currentMeta.artist;
+        const updatedAuthor = newAuthor.trim() || currentMeta.author;
+        const updatedRating = newRating.trim() || currentMeta.rating;
+
+        // Generate the updated directory name
+        const newSongSlug = updatedTitle
+            .trim()
+            .replace(/[\[\](){}\uff08\uff09\u3010\u3011]/g, '')
+            .replace(/[^a-zA-Z0-9-_]+/g, '-')
+            .replace(/-+/g, '-')
+            .replace(/^-|-$/g, '')
+            || targetSongSlug;
+
         const newSongFolder = path.join(LEVELS_POOL_DIR, newSongSlug);
-        try {
-            fs.renameSync(targetSongFolder, newSongFolder);
-            console.log(`\n🔄 Renamed directory framework bounds: ${targetSongSlug} -> ${newSongSlug}`);
-        } catch (renameErr) {
-            console.error(`⚠️ Folder renaming step encountered an issue:`, renameErr.message);
-        }
-    }
 
-    console.log('\n✨ Level profile modifications successfully evaluated!');
-    return true;
+        // Prevent renaming into an existing level directory
+        if (newSongSlug !== targetSongSlug && fs.existsSync(newSongFolder)) {
+            console.error(`[ERROR] A level directory named "${newSongSlug}" already exists.`);
+            return false;
+        }
+
+        // Save updated metadata
+        const manifestCreated = writeLevelManifest(
+            targetSongFolder,
+            updatedTitle,
+            updatedArtist,
+            updatedAuthor,
+            updatedRating,
+            selectedEngine
+        );
+
+        if (!manifestCreated) {
+            console.error('[ERROR] Failed updating level metadata.');
+            return false;
+        }
+
+        // Modify level assets
+        console.log('\n[INFO] Modifying level assets.');
+        console.log('Drag and drop a file, or press Enter to keep the current asset.');
+
+        const assets = [
+            {
+                prompt: 'New Jacket/Cover Artwork (.png, .webp, .jpg):\n> ',
+                destination: 'jacket.png'
+            },
+            {
+                prompt: 'New Audio Track (.mp3, .wav, .ogg, .m4a):\n> ',
+                destination: 'music.mp3'
+            },
+            {
+                prompt: 'New Chart Data File (.data, .json.gz):\n> ',
+                destination: 'level.data'
+            },
+            {
+                prompt: 'New Optional Audio Preview (.mp3, .wav, .ogg):\n> ',
+                destination: 'music_pre.mp3'
+            }
+        ];
+
+        let success = true;
+
+        for (const asset of assets) {
+            const input = await askQuestion(asset.prompt);
+
+            if (input.trim() === '') continue;
+
+            const result = await processAndLinkAsset(input, targetSongFolder, asset.destination);
+
+            if (!result) {
+                success = false;
+            }
+        }
+
+        // Rename the level directory
+        if (newSongSlug !== targetSongSlug) {
+            try {
+                fs.renameSync(targetSongFolder, newSongFolder);
+                console.log(`[INFO] Renamed level directory: ${targetSongSlug} -> ${newSongSlug}`);
+            } catch (err) {
+                console.error('[ERROR] Failed renaming level directory:', err.message);
+                success = false;
+            }
+        }
+
+        if (!success) {
+            console.error('\n[ERROR] Level modification completed with errors.');
+            return false;
+        }
+
+        console.log('\n[INFO] Level modification completed successfully.');
+        return true;
+    } catch (err) {
+        console.error('[ERROR] Failed modifying level:', err.message);
+        return false;
+    }
 }
 
 module.exports = {
