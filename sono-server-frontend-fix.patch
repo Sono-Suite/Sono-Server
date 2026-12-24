@@ -1,0 +1,274 @@
+diff --git a/frontend-lifecycle.js b/frontend-lifecycle.js
+index dc7e2f5..34fb203 100644
+--- a/frontend-lifecycle.js
++++ b/frontend-lifecycle.js
+@@ -1,6 +1,7 @@
+ const fs = require('fs');
+ const path = require('path');
+ const { execSync } = require('child_process');
++const crypto = require('crypto');
+ 
+ const sharePaths = new Set([
+     'posts', 'playlists', 'levels', 'skins', 'backgrounds', 'effects',
+@@ -24,26 +25,42 @@ function assertFrontendWorkspace(root = __dirname) {
+     return frontendDirectory;
+ }
+ 
++// Release archives do not necessarily contain Git history. Hash the frontend
++// build inputs so an update can invalidate a previous build in either case.
+ function getFrontendRevision(root = __dirname) {
+-    try {
+-        return execSync(
+-            'git log -1 --format=%H -- web/ src/ .cargo/ rust-toolchain rust-toolchain.toml',
+-            {
+-                cwd: root,
+-                encoding: 'utf8',
+-                stdio: ['ignore', 'pipe', 'ignore']
++    const frontendDirectory = path.join(root, 'web');
++    const hash = crypto.createHash('sha256');
++
++    function addFile(relativePath) {
++        const file = path.join(frontendDirectory, relativePath);
++        if (!fs.existsSync(file)) return;
++        const stat = fs.lstatSync(file);
++        if (stat.isDirectory()) {
++            for (const name of fs.readdirSync(file).sort()) {
++                addFile(path.join(relativePath, name));
+             }
+-        ).trim();
+-    } catch {
+-        return null;
++        } else if (stat.isFile()) {
++            hash.update(JSON.stringify([relativePath.split(path.sep).join('/'), stat.size]));
++            hash.update(fs.readFileSync(file));
++        }
++    }
++
++    for (const file of ['package.json', 'package-lock.json', 'svelte.config.js',
++        'vite.config.ts', 'tsconfig.json', 'base-path.js', 'src', 'static',
++        'scripts', '.env', '.env.local', '.env.production', '.env.production.local']) {
++        addFile(file);
+     }
++
++    // These environment settings can affect the static output.
++    for (const name of Object.keys(process.env).filter(name => name.startsWith('VITE_') || name.startsWith('PUBLIC_') || name.startsWith('WEB_') || name === 'NODE_ENV').sort()) {
++        hash.update(JSON.stringify([name, process.env[name]]));
++    }
++    return hash.digest('hex');
+ }
+ 
+ function isFrontendOutdated(root = __dirname) {
+     const revision = getFrontendRevision(root);
+ 
+-    if (!revision) return false;
+-
+     const revisionFile = path.join(
+         root, 'web', 'build', '.revision'
+     );
+@@ -75,12 +92,23 @@ function ensureFrontendBuilt({ root = __dirname, run = execSync } = {}) {
+     const frontendDirectory = assertFrontendWorkspace(root);
+     const modulesDirectory = path.join(frontendDirectory, 'node_modules');
+     const requiredPackages = ['@sveltejs/kit', '@sveltejs/adapter-static', 'svelte', 'vite'];
++    const viteBinary = process.platform === 'win32' ? 'vite.cmd' : 'vite';
++    const dependencyFingerprint = crypto.createHash('sha256')
++        .update(fs.readFileSync(path.join(frontendDirectory, 'package.json')))
++        .update(fs.readFileSync(path.join(frontendDirectory, 'package-lock.json')))
++        .digest('hex');
++    const dependencyMarker = path.join(modulesDirectory, '.sono-dependencies');
++
+     const packagesInstalled = fs.existsSync(path.join(modulesDirectory, '.package-lock.json')) &&
+-        requiredPackages.every((name) => fs.existsSync(path.join(modulesDirectory, ...name.split('/'), 'package.json')));
++        fs.existsSync(path.join(modulesDirectory, '.bin', viteBinary)) &&
++        requiredPackages.every((name) => fs.existsSync(path.join(modulesDirectory, ...name.split('/'), 'package.json'))) &&
++        fs.existsSync(dependencyMarker) &&
++        fs.readFileSync(dependencyMarker, 'utf8') === dependencyFingerprint;
+ 
+-    if (!packagesInstalled || isFrontendOutdated(root)) {
++    if (!packagesInstalled) {
+         console.log('[INFO] Installing SvelteKit frontend dependencies...');
+-        run('npm ci', { cwd: frontendDirectory, stdio: 'inherit' });
++        run('npm ci --include=dev --bin-links=true', { cwd: frontendDirectory, stdio: 'inherit' });
++        fs.writeFileSync(dependencyMarker, dependencyFingerprint);
+     }
+ 
+     console.log('[INFO] Building the SvelteKit frontend for Express...');
+diff --git a/frontend-lifecycle.test.js b/frontend-lifecycle.test.js
+index c4f29fb..52c1d90 100644
+--- a/frontend-lifecycle.test.js
++++ b/frontend-lifecycle.test.js
+@@ -3,7 +3,8 @@ const fs = require('node:fs');
+ const os = require('node:os');
+ const path = require('node:path');
+ const test = require('node:test');
+-const { assertFrontendBuild, ensureFrontendBuilt, sharePaths } = require('./frontend-lifecycle');
++const crypto = require('node:crypto');
++const { assertFrontendBuild, ensureFrontendBuilt, isFrontendOutdated, sharePaths } = require('./frontend-lifecycle');
+ 
+ function createWorkspace() {
+     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sono-frontend-lifecycle-'));
+@@ -18,6 +19,33 @@ function createWorkspace() {
+     return { root, frontend };
+ }
+ 
++function createDependencies(frontend, { binary = true, marker = true } = {}) {
++    const modules = path.join(frontend, 'node_modules');
++    for (const name of ['@sveltejs/kit', '@sveltejs/adapter-static', 'svelte', 'vite']) {
++        const directory = path.join(modules, ...name.split('/'));
++        fs.mkdirSync(directory, { recursive: true });
++        fs.writeFileSync(path.join(directory, 'package.json'), '{}');
++    }
++    fs.writeFileSync(path.join(modules, '.package-lock.json'), '{}');
++    if (binary) {
++        fs.mkdirSync(path.join(modules, '.bin'), { recursive: true });
++        fs.writeFileSync(path.join(modules, '.bin', process.platform === 'win32' ? 'vite.cmd' : 'vite'), '');
++    }
++    if (marker) {
++        const fingerprint = crypto.createHash('sha256')
++            .update(fs.readFileSync(path.join(frontend, 'package.json')))
++            .update(fs.readFileSync(path.join(frontend, 'package-lock.json')))
++            .digest('hex');
++        fs.writeFileSync(path.join(modules, '.sono-dependencies'), fingerprint);
++    }
++}
++
++function createBuild(frontend) {
++    fs.mkdirSync(path.join(frontend, 'build', '_app'), { recursive: true });
++    fs.writeFileSync(path.join(frontend, 'build', 'index.html'), '');
++    fs.writeFileSync(path.join(frontend, 'build', '200.html'), '');
++}
++
+ test('runtime artifact check explains how to build when output is missing', (t) => {
+     const { root, frontend } = createWorkspace();
+     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+@@ -31,12 +59,7 @@ test('runtime artifact check explains how to build when output is missing', (t)
+ test('launcher builds the frontend without reinstalling healthy dependencies', (t) => {
+     const { root, frontend } = createWorkspace();
+     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+-    for (const name of ['@sveltejs/kit', '@sveltejs/adapter-static', 'svelte', 'vite']) {
+-        const directory = path.join(frontend, 'node_modules', ...name.split('/'));
+-        fs.mkdirSync(directory, { recursive: true });
+-        fs.writeFileSync(path.join(directory, 'package.json'), '{}');
+-    }
+-    fs.writeFileSync(path.join(frontend, 'node_modules', '.package-lock.json'), '{}');
++    createDependencies(frontend);
+     const commands = [];
+     const output = ensureFrontendBuilt({ root, run(command) {
+         commands.push(command);
+@@ -49,27 +72,55 @@ test('launcher builds the frontend without reinstalling healthy dependencies', (
+     assert.equal(output, path.join(frontend, 'build'));
+ });
+ 
+-test('launcher installs dependencies only when its SvelteKit workspace is incomplete', (t) => {
++test('launcher reinstalls dependencies when the Vite executable is missing', (t) => {
+     const { root, frontend } = createWorkspace();
+     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
++    createDependencies(frontend, { binary: false });
+     const commands = [];
+     ensureFrontendBuilt({ root, run(command) {
+         commands.push(command);
+-        if (command === 'npm ci') {
+-            for (const name of ['@sveltejs/kit', '@sveltejs/adapter-static', 'svelte', 'vite']) {
+-                const directory = path.join(frontend, 'node_modules', ...name.split('/'));
+-                fs.mkdirSync(directory, { recursive: true });
+-                fs.writeFileSync(path.join(directory, 'package.json'), '{}');
+-            }
+-            fs.writeFileSync(path.join(frontend, 'node_modules', '.package-lock.json'), '{}');
++        if (command === 'npm ci --include=dev --bin-links=true') {
++            createDependencies(frontend, { marker: false });
+         } else {
+-            fs.mkdirSync(path.join(frontend, 'build'), { recursive: true });
+-            fs.mkdirSync(path.join(frontend, 'build', '_app'), { recursive: true });
+-            fs.writeFileSync(path.join(frontend, 'build', 'index.html'), '');
+-            fs.writeFileSync(path.join(frontend, 'build', '200.html'), '');
++            createBuild(frontend);
+         }
+     } });
+-    assert.deepEqual(commands, ['npm ci', 'npm run build']);
++    assert.deepEqual(commands, ['npm ci --include=dev --bin-links=true', 'npm run build']);
++});
++
++test('launcher installs fresh dependencies and reinstalls when the lockfile changes', (t) => {
++    const { root, frontend } = createWorkspace();
++    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
++    const commands = [];
++    const run = (command) => {
++        commands.push(command);
++        if (command === 'npm ci --include=dev --bin-links=true') {
++            createDependencies(frontend, { marker: false });
++        } else {
++            createBuild(frontend);
++        }
++    };
++    ensureFrontendBuilt({ root, run });
++    assert.deepEqual(commands, ['npm ci --include=dev --bin-links=true', 'npm run build']);
++    commands.length = 0;
++    fs.writeFileSync(path.join(frontend, 'package-lock.json'), '{"changed":true}');
++    assert.equal(isFrontendOutdated(root), true);
++    ensureFrontendBuilt({ root, run });
++    assert.deepEqual(commands, ['npm ci --include=dev --bin-links=true', 'npm run build']);
++});
++
++test('release archives detect changed sources without Git and reuse installed dependencies', (t) => {
++    const { root, frontend } = createWorkspace();
++    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
++    createDependencies(frontend);
++    ensureFrontendBuilt({ root, run() { createBuild(frontend); } });
++    assert.equal(isFrontendOutdated(root), false);
++    fs.writeFileSync(path.join(frontend, 'src', 'routes', '+layout.ts'), 'changed');
++    assert.equal(isFrontendOutdated(root), true);
++    const commands = [];
++    ensureFrontendBuilt({ root, run(command) { commands.push(command); createBuild(frontend); } });
++    assert.deepEqual(commands, ['npm run build']);
++    assert.equal(isFrontendOutdated(root), false);
+ });
+ 
+ test('share router compatibility covers the existing Sonolus SPA share collections', () => {
+@@ -80,9 +131,10 @@ test('share router compatibility covers the existing Sonolus SPA share collectio
+ });
+ 
+ test('runtime checks for static artifacts and never runs npm', () => {
+-    const source = fs.readFileSync(path.join(__dirname, 'index.js'), 'utf8');
+-    assert.match(source, /assertFrontendBuild\(__dirname\)/);
++    const source = fs.readFileSync(path.join(__dirname, 'appHelpers', 'sonolus.js'), 'utf8');
++    assert.match(source, /assertFrontendBuild\(ROOT\)/);
+     assert.doesNotMatch(source, /execSync\(['"]npm (?:ci|install|run build)/);
+     const installer = fs.readFileSync(path.join(__dirname, 'install.js'), 'utf8');
+-    assert.match(installer, /ensureFrontendBuilt\(\)/);
++    assert.match(installer, /spawn\('node', \[path\.join\(__dirname, 'start\.js'\)\]/);
++    assert.doesNotMatch(installer, /ensureFrontendBuilt\(\)/);
+ });
+diff --git a/install.js b/install.js
+index b3f3a8b..9c7e4ab 100644
+--- a/install.js
++++ b/install.js
+@@ -1,7 +1,6 @@
+ const fs = require('fs');
+ const path = require('path');
+ const readline = require('readline');
+-const { ensureFrontendBuilt } = require('./frontend-lifecycle');
+ 
+ const { UPLOADS_DIR, ENGINES_POOL_DIR, LEVELS_POOL_DIR, SOURCE_DIR, TEMP_EXTRACT_DIR } = require('./config.js');
+ const { hasPackageFiles, hasLevelConfigurations, cleanBuildTargets, getAvailableEngines } = require('./install-helpers.js');
+@@ -29,13 +28,6 @@ const askQuestion = (query) => new Promise((resolve) => rl.question(query, resol
+ const runSonoServer = async function () {
+     console.log('\n[INFO] Launching the Sonolus Server');
+ 
+-    try {
+-        ensureFrontendBuilt();
+-    } catch (frontendError) {
+-        console.error('[ERROR] Could not prepare the SvelteKit frontend:', frontendError.message);
+-        return;
+-    }
+-
+     // 1. Close this temporary configuration readline instance right before handing over control
+     rl.close();
+ 
+@@ -45,7 +37,7 @@ const runSonoServer = async function () {
+             const { spawn } = require('child_process');
+ 
+             // Spawn the server index file using your exact inheritance layout
+-            const serverProcess = spawn('node', ['index.js'], { stdio: 'inherit' });
++            const serverProcess = spawn('node', [path.join(__dirname, 'start.js')], { stdio: 'inherit' });
+ 
+             serverProcess.on('close', (code) => {
+                 console.log(`\n[INFO] Sonolus server exited with code ${code}.`);

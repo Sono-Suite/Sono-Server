@@ -46,7 +46,14 @@ See [background export architecture and limits](docs/background-export.md).
 
 The standard frontend build requires Node.js and a complete precompiled renderer
 artifact set under `static/renderer-wasm/`. It runs the compatibility and
-freshness checks without invoking Cargo, rustup, or wasm-bindgen-cli:
+artifact-integrity checks without invoking Cargo, rustup, or wasm-bindgen-cli.
+It can run from a standalone copy of `web/`; it does not inspect the parent
+repository. The manifest records the source digest captured during WASM
+generation. That build-time fingerprint includes the repository-root shared
+Watch evaluator because the browser Rust crate imports it. Source freshness is
+checked when regenerating WASM, while the standard build verifies artifact
+SHA-256 hashes, the locked wasm-bindgen version, and the `RendererSession`
+interface:
 
 ```sh
 npm ci
@@ -54,8 +61,8 @@ npm run build
 ```
 
 CI publishes that artifact set as `sono-renderer-wasm`. For a source build that
-regenerates WASM locally, install the Rust target and `wasm-bindgen-cli` version
-matching `Cargo.lock`, then run:
+regenerates WASM locally, use the full repository checkout, install the Rust
+target and `wasm-bindgen-cli` version matching `Cargo.lock`, then run:
 
 ```sh
 rustup target add wasm32-unknown-unknown

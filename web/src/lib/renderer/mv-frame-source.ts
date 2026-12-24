@@ -12,6 +12,7 @@ export type MvFrameResult = {
   decodeMs: number;
   compositeMs: number;
   frameBytes: number;
+  gpuCanvas?: OffscreenCanvas;
 };
 
 export function fitMvFrameSize(sourceWidth: number, sourceHeight: number, targetWidth: number, targetHeight: number) {
@@ -33,6 +34,9 @@ export class MvFrameSource {
   private input?: Input;
   private sink?: VideoSampleSink;
   private current?: VideoSample;
+  private sequentialSamples?: AsyncGenerator<VideoSample, void, unknown>;
+  private nextSequentialSample?: Promise<IteratorResult<VideoSample, void>>;
+  private prefetchedSample?: VideoSample;
   private origin = 0;
   private lastOutput = '';
   private currentFrameBytes = 0;
@@ -94,10 +98,13 @@ export class MvFrameSource {
     brightnessPercent: number,
     mediaOffsetSeconds: number,
     renderer: MvFrameRenderer,
-    isCurrent: () => boolean
+    isCurrent: () => boolean,
+    gpuUpload = false,
+    retainCpuReference = false
   ): Promise<MvFrameResult> {
     if (!this.input || !this.sink) throw new Error('Load an MV before rendering it.');
     if (!Number.isFinite(chartTime) || !Number.isFinite(mediaOffsetSeconds) || chartTime + mediaOffsetSeconds < 0) {
+      await this.stopSequentialSamples();
       renderer.clear_mv_frame();
       this.closeCurrent();
       return { present: false, decodeMs: 0, compositeMs: 0, frameBytes: 0 };
@@ -113,7 +120,18 @@ export class MvFrameSource {
     const currentDuration = this.current?.duration;
     const currentEnd = currentStart + (Number.isFinite(currentDuration) && currentDuration! > 0 ? currentDuration! : 1 / 30);
     const currentCoversTime = this.current && mediaChartTime >= currentStart && mediaChartTime < currentEnd;
-    let sample: VideoSample | null = currentCoversTime ? this.current! : await this.sink.getSample(mediaTime);
+    let sample: VideoSample | null;
+    if (currentCoversTime) {
+      sample = this.current!;
+    } else if (this.sequentialSamples && (!this.current || mediaChartTime >= currentEnd)) {
+      // `samples()` keeps a small bounded decoder queue and pre-decodes future
+      // frames. Reuse it for forward playback instead of creating a new
+      // getSample decoder pipeline at every video-frame boundary.
+      sample = await this.sequentialSampleAt(mediaChartTime);
+    } else {
+      await this.stopSequentialSamples();
+      sample = await this.sink.getSample(mediaTime);
+    }
     const decodeMs = performance.now() - started;
     if (!isCurrent()) {
       if (sample && sample !== this.current) sample.close();
@@ -134,12 +152,14 @@ export class MvFrameSource {
     }
 
     const changed = sample !== this.current;
-    if (!changed && this.lastOutput === `${targetWidth}x${targetHeight}:${brightnessPercent}`) {
-      return { present: true, decodeMs, compositeMs: 0, frameBytes: this.currentFrameBytes };
+    const outputMode = gpuUpload ? (retainCpuReference ? 'gpu+cpu' : 'gpu') : 'cpu';
+    if (!changed && this.lastOutput === `${targetWidth}x${targetHeight}:${brightnessPercent}:${outputMode}`) {
+      return { present: true, decodeMs, compositeMs: 0, frameBytes: this.currentFrameBytes, gpuCanvas: gpuUpload ? this.canvas : undefined };
     }
     if (changed) {
       this.closeCurrent();
       this.current = sample;
+      if (!this.sequentialSamples) this.startSequentialSamples(sample.timestamp + sampleDuration);
     }
 
     const size = fitMvFrameSize(sample.displayWidth, sample.displayHeight, targetWidth, targetHeight);
@@ -155,15 +175,26 @@ export class MvFrameSource {
     this.context.fillStyle = '#000';
     this.context.fillRect(0, 0, size.width, size.height);
     sample.draw(this.context, 0, 0, size.width, size.height);
+    if (gpuUpload) {
+      const byteLength = size.width * size.height * 4;
+      if (retainCpuReference) {
+        const pixels = this.context.getImageData(0, 0, size.width, size.height).data;
+        renderer.set_mv_frame_rgba(size.width, size.height, new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength), brightnessPercent);
+      }
+      this.lastOutput = `${targetWidth}x${targetHeight}:${brightnessPercent}:${outputMode}`;
+      this.currentFrameBytes = byteLength;
+      return { present: true, decodeMs, compositeMs: performance.now() - compositeStarted, frameBytes: byteLength, gpuCanvas: this.canvas };
+    }
     const pixels = this.context.getImageData(0, 0, size.width, size.height).data;
     renderer.set_mv_frame_rgba(size.width, size.height, new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength), brightnessPercent);
-    this.lastOutput = `${targetWidth}x${targetHeight}:${brightnessPercent}`;
+    this.lastOutput = `${targetWidth}x${targetHeight}:${brightnessPercent}:cpu`;
     this.currentFrameBytes = pixels.byteLength;
     return { present: true, decodeMs, compositeMs: performance.now() - compositeStarted, frameBytes: pixels.byteLength };
   }
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    await this.stopSequentialSamples();
     this.closeCurrent();
     this.sink = undefined;
     this.input?.dispose();
@@ -179,5 +210,68 @@ export class MvFrameSource {
     this.current = undefined;
     this.lastOutput = '';
     this.currentFrameBytes = 0;
+  }
+
+  private startSequentialSamples(startTimestamp: number) {
+    if (!this.sink) return;
+    this.sequentialSamples = this.sink.samples(startTimestamp, Number.POSITIVE_INFINITY);
+    this.requestNextSequentialSample();
+  }
+
+  private requestNextSequentialSample() {
+    if (!this.sequentialSamples || this.nextSequentialSample || this.prefetchedSample) return;
+    const next = this.sequentialSamples.next();
+    // The promise is observed again when playback reaches the queued sample;
+    // attach a handler now so a background decoder error is never unhandled.
+    void next.catch(() => undefined);
+    this.nextSequentialSample = next;
+  }
+
+  private async sequentialSampleAt(chartTime: number): Promise<VideoSample | null> {
+    let selected: VideoSample | undefined;
+    while (true) {
+      let next: IteratorResult<VideoSample, void> | undefined;
+      if (this.prefetchedSample) {
+        next = { done: false, value: this.prefetchedSample };
+        this.prefetchedSample = undefined;
+      } else if (this.nextSequentialSample) {
+        const pending = this.nextSequentialSample;
+        this.nextSequentialSample = undefined;
+        next = await pending;
+      }
+      if (!next || next.done) break;
+
+      const sample = next.value;
+      if (sample.timestamp - this.origin > chartTime + 1e-10) {
+        this.prefetchedSample = sample;
+        break;
+      }
+      if (selected) selected.close();
+      selected = sample;
+      const duration = Number.isFinite(sample.duration) && sample.duration > 0 ? sample.duration : 1 / 30;
+      const start = sample.timestamp - this.origin;
+      this.requestNextSequentialSample();
+      if (chartTime >= start && chartTime < start + duration) return selected;
+    }
+    // A gap in the source remains blank until the next sample starts, matching
+    // getSample() duration handling. The future decoded sample stays bounded
+    // in `prefetchedSample` for the following playback request.
+    selected?.close();
+    return null;
+  }
+
+  private async stopSequentialSamples() {
+    const iterator = this.sequentialSamples;
+    const pending = this.nextSequentialSample;
+    const prefetched = this.prefetchedSample;
+    this.sequentialSamples = undefined;
+    this.nextSequentialSample = undefined;
+    this.prefetchedSample = undefined;
+    if (prefetched && prefetched !== this.current) prefetched.close();
+    if (iterator) {
+      const result = pending ? await pending.catch(() => undefined) : undefined;
+      if (result && !result.done && result.value !== this.current) result.value.close();
+      await iterator.return(undefined).catch(() => undefined);
+    }
   }
 }

@@ -21,20 +21,21 @@ async function run() {
   const canvas = document.createElement('canvas');
   const base64 = (blob: Blob) => new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve((reader.result as string).split(',')[1]); reader.onerror = reject; reader.readAsDataURL(blob); });
   document.body.append(canvas);
-  const render = async (frameIndex: number, backend: 'cpu' | 'webgpu' | 'auto' = 'cpu', width = 320, height = 180) => {
-    const frame = await rpc('render_frame', { frameIndex, fps: 60, width, height, backend }) as RenderedPixels;
+  const render = async (frameIndex: number, backend: 'cpu' | 'webgpu' | 'auto' = 'cpu', width = 320, height = 180, diagnostics = false, experimentalBlurMode?: 'baseline' | 'paired' | 'half-resolution', inspectGpuUiEffects = false, inspectPixels = true) => {
+    const frame = await rpc('render_frame', { frameIndex, fps: 60, width, height, backend, diagnostics, debugValidation: diagnostics || experimentalBlurMode !== undefined, experimentalBlurMode, inspectGpuUiEffects }) as RenderedPixels & { debugGpuEffects?: Array<{ kind: string; radius: number; sigma: number }>; readbackBatchParity?: unknown; legacyGpuParity?: unknown };
     const presentationStarted = performance.now();
     if (canvas.width !== frame.width) canvas.width = frame.width;
     if (canvas.height !== frame.height) canvas.height = frame.height;
     const context = canvas.getContext('2d')!;
-    if (frame.bitmap) { context.drawImage(frame.bitmap, 0, 0); frame.bitmap.close(); }
-    else {
+    if (frame.bitmap) { if (inspectPixels) context.drawImage(frame.bitmap, 0, 0); frame.bitmap.close(); }
+    else if (inspectPixels) {
       const rgb = new Uint8Array(frame.rgb!);
       const rgba = new Uint8ClampedArray(width * height * 4);
       for (let index = 0; index < width * height; index++) { rgba.set(rgb.subarray(index * 3, index * 3 + 3), index * 4); rgba[index * 4 + 3] = 255; }
       context.putImageData(new ImageData(rgba, width, height), 0, 0);
     }
     if(frame.timings)frame.timings.presentationMs=performance.now()-presentationStarted;
+    if (!inspectPixels) return frame;
     return frame;
   };
   const metrics = (a: Uint8ClampedArray, b: Uint8ClampedArray) => {
@@ -54,11 +55,134 @@ async function run() {
     referenceCanvas.getContext('2d')!.drawImage(image, 0, 0); image.close();
     return referenceCanvas.getContext('2d')!.getImageData(0, 0, 320, 180).data;
   };
+  const coldStartStarted = performance.now();
   try {
     await rpc('initialize');
-    for (const [type, name] of [['load_engine', 'Horizon.zip'], ['load_level', 'dreamer.json.gz'], ['load_resources', 'project(1).scp']]) {
-      const bytes = await fetch(`/__test__/fixture/${encodeURIComponent(name)}`).then((response) => response.arrayBuffer());
-      await rpc(type, { bytes }, [bytes]);
+    const packageProbe = config.packageProbe;
+    const fixtureFiles = packageProbe
+      ? [['load_engine', packageProbe.files.engine], ['load_level', packageProbe.files.level], ['load_resources', packageProbe.files.resources]]
+      : [['load_engine', 'Horizon.zip'], ['load_level', 'dreamer.json.gz'], ['load_resources', 'project(1).scp']];
+    for (const [type, name] of fixtureFiles) {
+      const url = packageProbe
+        ? `/__test__/package/${encodeURIComponent(name)}`
+        : `/__test__/fixture/${encodeURIComponent(name)}`;
+      const bytes = await fetch(url).then((response) => {
+        if (!response.ok) throw new Error(`Renderer fixture returned HTTP ${response.status}: ${url}`);
+        return response.arrayBuffer();
+      });
+      await rpc(type, { bytes, ...(packageProbe && type === 'load_resources' ? { skinName: '' } : {}) }, [bytes]);
+    }
+    const coldStartMs = performance.now() - coldStartStarted;
+    if (packageProbe) {
+      const sha256 = async (bytes: Uint8Array) => {
+        const copied = new Uint8Array(bytes.length);
+        copied.set(bytes);
+        return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', copied.buffer)))
+          .map((byte) => byte.toString(16).padStart(2, '0')).join('');
+      };
+      const samples = [];
+      const diagnosticPngs = [];
+      let packageError: string | undefined;
+      try {
+      for (const skin of packageProbe.skins) {
+        if (skin.name !== null) {
+          const bytes = await fetch(`/__test__/package/${encodeURIComponent(packageProbe.files.resources)}`).then((response) => response.arrayBuffer());
+          await rpc('load_resources', { bytes, skinName: skin.name }, [bytes]);
+        }
+        for (const sample of packageProbe.samples) {
+          const frame = await render(sample.frameIndex, 'cpu', packageProbe.width, packageProbe.height, true);
+          const rgba = canvas.getContext('2d')!.getImageData(0, 0, packageProbe.width, packageProbe.height).data;
+          const rgb = new Uint8Array(packageProbe.width * packageProbe.height * 3);
+          for (let pixel = 0; pixel < packageProbe.width * packageProbe.height; pixel++) {
+            rgb.set(rgba.subarray(pixel * 4, pixel * 4 + 3), pixel * 3);
+          }
+          const actualSha256 = await sha256(rgb);
+          const response = await fetch(`/__test__/package/${encodeURIComponent(sample.references[skin.key])}`);
+          if (!response.ok) throw new Error(`Native package reference returned HTTP ${response.status}.`);
+          const ppm = new Uint8Array(await response.arrayBuffer());
+          const header = new TextEncoder().encode(`P6\n${packageProbe.width} ${packageProbe.height}\n255\n`);
+          if (ppm.length !== header.length + rgb.length || header.some((byte, index) => ppm[index] !== byte)) {
+            throw new Error(`Native PPM reference has an unexpected header or size for ${skin.key} at frame ${sample.frameIndex}.`);
+          }
+          const expectedSha256 = await sha256(ppm.subarray(header.length));
+          const expectedRgb = ppm.subarray(header.length);
+          let pixelMismatchCount = 0;
+          let maximumChannelError = 0;
+          let absoluteChannelError = 0;
+          let firstMismatch: { pixel: number; actual: number[]; expected: number[] } | undefined;
+          for (let pixel = 0; pixel < packageProbe.width * packageProbe.height; pixel++) {
+            let different = false;
+            for (let channel = 0; channel < 3; channel++) {
+              const actual = rgb[pixel * 3 + channel];
+              const expected = expectedRgb[pixel * 3 + channel];
+              const error = Math.abs(actual - expected);
+              maximumChannelError = Math.max(maximumChannelError, error);
+              absoluteChannelError += error;
+              different ||= error !== 0;
+            }
+            if (different) {
+              pixelMismatchCount++;
+              firstMismatch ??= {
+                pixel,
+                actual: Array.from(rgb.subarray(pixel * 3, pixel * 3 + 3)),
+                expected: Array.from(expectedRgb.subarray(pixel * 3, pixel * 3 + 3))
+              };
+            }
+          }
+          if (frame.summary.skin_draws <= 0) throw new Error(`No skin sprites rendered for ${skin.key} at frame ${sample.frameIndex}.`);
+          if (pixelMismatchCount) diagnosticPngs.push({ name: `${skin.key}-${sample.frameIndex}`, data: canvas.toDataURL('image/png').split(',')[1] });
+          samples.push({
+            skin: skin.key,
+            skinName: skin.name,
+            frameIndex: sample.frameIndex,
+            timeSeconds: frame.summary.time_seconds,
+            entities: frame.summary.entities,
+            activeEntities: frame.summary.active_entities,
+            skinDraws: frame.summary.skin_draws,
+            drawSha1: frame.summary.draw_sha1,
+            skinRgbaSha1: frame.summary.skin_rgba_sha1,
+            backgroundRgbaSha1: frame.summary.background_rgba_sha1,
+            runtimeSkinTransform: frame.summary.runtime_skin_transform,
+            runtimeBackgroundQuad: frame.summary.runtime_background_quad,
+            particleInstances: frame.summary.particle_instances,
+            particleInstanceSha1: frame.summary.particle_instance_sha1,
+            particleDraws: frame.summary.particle_draws,
+            particleDrawSha1: frame.summary.particle_draw_sha1,
+            particleDrawCornersSha1: frame.summary.particle_draw_corners_sha1,
+            particleDrawAlphaSha1: frame.summary.particle_draw_alpha_sha1,
+            particleDrawSpriteColorSha1: frame.summary.particle_draw_sprite_color_sha1,
+            particleDrawOrderSha1: frame.summary.particle_draw_order_sha1,
+            particleRgbaSha1: frame.summary.particle_rgba_sha1,
+            runtimeParticleTransform: frame.summary.runtime_particle_transform,
+            backend: frame.backend,
+            actualRgbSha256: actualSha256,
+            expectedRgbSha256: expectedSha256,
+            pixelExactNativeParity: pixelMismatchCount === 0,
+            pixelMismatchCount,
+            maximumChannelError,
+            meanAbsoluteChannelError: absoluteChannelError / rgb.length,
+            firstMismatch
+          });
+        }
+      }
+      } catch (error) {
+        packageError = error instanceof Error ? error.message : String(error);
+      }
+      const status = packageError || samples.some((sample) => !sample.pixelExactNativeParity) ? 'FAIL' : 'PASS';
+      return {
+        browser: navigator.userAgent,
+        packageProbe: {
+          status,
+          error: packageError,
+          package: packageProbe.package,
+          engine: packageProbe.files.engine,
+          level: packageProbe.files.level,
+          resources: packageProbe.files.resources,
+          dimensions: { width: packageProbe.width, height: packageProbe.height },
+          samples,
+          diagnosticPngs
+        }
+      };
     }
     const comparisons = [];
     for (const reference of [...config.references, ...config.endReferences.map((entry: object) => ({ ...entry, tail: true })), config.references[0], config.references[1]]) {
@@ -112,10 +236,18 @@ async function run() {
         return { blueRatio: blue / (pixels.length / 4), redRatio: red / (pixels.length / 4), meanBrightness: sum / (pixels.length / 4) };
       };
       await setMvBrightness(100);
+      const mvDecodeTimings: Array<{ frameIndex: number; wallMs: number; decodeMs?: number; conversionMs?: number }> = [];
+      const firstMvStarted = performance.now();
       const mvCpuFrame = await render(255, 'cpu');
+      mvDecodeTimings.push({ frameIndex: 255, wallMs: performance.now() - firstMvStarted, decodeMs: mvCpuFrame.timings?.mvDecodeMs, conversionMs: mvCpuFrame.timings?.mvCompositeMs });
       const mvCpuPixels = canvas.getContext('2d')!.getImageData(0, 0, 320, 180).data.slice();
       const mvCpu = colorCounts(mvCpuPixels);
       if (mvCpuFrame.summary.frame_index !== 255 || mvCpu.blueRatio < 0.65 || mvCpu.redRatio > 0.2) throw new Error(`Timestamped MV CPU frame did not select the expected blue 4.25-second sample: ${JSON.stringify(mvCpu)}`);
+      for (const frameIndex of [256, 257, 258, 259]) {
+        const started = performance.now();
+        const frame = await render(frameIndex, 'cpu');
+        mvDecodeTimings.push({ frameIndex, wallMs: performance.now() - started, decodeMs: frame.timings?.mvDecodeMs, conversionMs: frame.timings?.mvCompositeMs });
+      }
       await setMvBrightness(0);
       const mvDarkFrame = await render(256, 'cpu');
       const mvDark = colorCounts(canvas.getContext('2d')!.getImageData(0, 0, 320, 180).data);
@@ -124,12 +256,17 @@ async function run() {
       const mvBrightFrame = await render(257, 'cpu');
       const mvBright = colorCounts(canvas.getContext('2d')!.getImageData(0, 0, 320, 180).data);
       if (mvBright.meanBrightness < mvCpu.meanBrightness + 100) throw new Error(`MV brightness 200% did not brighten the video background: ${JSON.stringify({ mvCpu, mvBright })}`);
+      await setMvBrightness(100);
       const mvGpuFrame = await render(255, 'webgpu');
       const mvGpu = mvGpuFrame.backend === 'webgpu'
         ? metrics(canvas.getContext('2d')!.getImageData(0, 0, 320, 180).data, mvCpuPixels)
         : undefined;
+      mvBackend = { mediaTimeSeconds: 255 / 60 + bgmOffsetSeconds, expectedVideoColor: 'blue', cpu: mvCpu, sequentialPreviewDecodeTimings: mvDecodeTimings, brightness0: mvDark, brightness200: mvBright, gpuRequestedBackend: mvGpuFrame.backend, gpuFallback: mvGpuFrame.backendReason, gpuParity: mvGpu, adapter: mvGpuFrame.adapterInfo };
+      (globalThis as unknown as { rendererPartialFailure?: unknown }).rendererPartialFailure = {
+        failedCheck: 'CPU/WebGPU MV frame parity exceeds the existing two-channel tolerance',
+        mvBackend
+      };
       if (mvGpu && mvGpu.pixelsOverTwo > 0) throw new Error(`CPU/WebGPU MV frame parity exceeds the existing two-channel tolerance: ${JSON.stringify(mvGpu)}`);
-      mvBackend = { mediaTimeSeconds: 255 / 60 + bgmOffsetSeconds, expectedVideoColor: 'blue', cpu: mvCpu, brightness0: mvDark, brightness200: mvBright, gpuRequestedBackend: mvGpuFrame.backend, gpuFallback: mvGpuFrame.backendReason, gpuParity: mvGpu, adapter: mvGpuFrame.adapterInfo };
       await rpc('clear_mv');
     }
     const packageBytes = await fetch('/__test__/presentation.zip').then((response) => response.arrayBuffer());
@@ -141,8 +278,69 @@ async function run() {
       const expected = await referencePixels(reference.png_file, true);
       const cpu = metrics(canvas.getContext('2d')!.getImageData(0, 0, 320, 180).data, expected);
       let gpu;
-      if (!gpuBlocked) { await render(reference.frame_index, 'webgpu'); gpu = metrics(canvas.getContext('2d')!.getImageData(0, 0, 320, 180).data, expected); }
+      if (!gpuBlocked) {
+        await render(reference.frame_index, 'webgpu');
+        gpu = metrics(canvas.getContext('2d')!.getImageData(0, 0, 320, 180).data, expected);
+      }
       hudComparisons.push({ frame: reference.frame_index, cpu, gpu, state: frame.presentationState });
+    }
+    let blurParity;
+    if (!gpuBlocked) {
+      let highRadiusFrame: number | undefined;
+      let highRadiusEffects: Array<{ kind: string; radius: number; sigma: number }> = [];
+      const scanFrames: number[] = [];
+      const scannedEffectKinds = { glow: 0, backlight: 0, maxGlowRadius: 0, maxBacklightRadius: 0 };
+      for (let frameIndex = 0; frameIndex <= 720; frameIndex += 6) {
+        scanFrames.push(frameIndex);
+        const frame = await render(frameIndex, 'webgpu', 1920, 1080, false, undefined, true, false);
+        if (frame.backend !== 'webgpu') throw new Error(`GPU UI effect scan fell back at frame ${frameIndex}: ${frame.backendReason ?? 'unknown reason'}`);
+        const effects = frame.debugGpuEffects ?? [];
+        for (const effect of effects) {
+          if (effect.kind === 'glow') { scannedEffectKinds.glow++; scannedEffectKinds.maxGlowRadius = Math.max(scannedEffectKinds.maxGlowRadius, effect.radius); }
+          if (effect.kind === 'backlight') { scannedEffectKinds.backlight++; scannedEffectKinds.maxBacklightRadius = Math.max(scannedEffectKinds.maxBacklightRadius, effect.radius); }
+        }
+        const high = effects.filter((effect) => effect.radius >= 32);
+        const hasGlow = effects.some((effect) => effect.kind === 'glow');
+        const hasHighRadiusEffect = high.length > 0;
+        if (hasGlow && hasHighRadiusEffect) {
+          highRadiusFrame = frameIndex;
+          highRadiusEffects = effects;
+          break;
+        }
+      }
+      if (highRadiusFrame === undefined) {
+        (globalThis as unknown as { rendererPartialFailure?: unknown }).rendererPartialFailure = { failedCheck: 'No frame with Glow and a large-radius presentation blur found', scanFrames, scannedEffectKinds };
+        throw new Error(`No scanned presentation frame contained a Glow and any blur radius >= 32 (${scanFrames.length} samples): ${JSON.stringify(scannedEffectKinds)}.`);
+      }
+      const measureBlurModes = async (width: number, height: number) => {
+        const cpuFrame = await render(highRadiusFrame!, 'cpu', width, height);
+        if (cpuFrame.backend !== 'cpu') throw new Error(`CPU blur reference unexpectedly used ${cpuFrame.backend}.`);
+        const cpuPixels = canvas.getContext('2d')!.getImageData(0, 0, width, height).data.slice();
+        const baselineStarted = performance.now();
+        const baselineFrame = await render(highRadiusFrame!, 'webgpu', width, height, true);
+        const baselineRenderMs = performance.now() - baselineStarted;
+        if (baselineFrame.backend !== 'webgpu') throw new Error(`Baseline blur GPU frame fell back: ${baselineFrame.backendReason ?? 'unknown reason'}`);
+        const baselinePixels = canvas.getContext('2d')!.getImageData(0, 0, width, height).data.slice();
+        const pairedStarted = performance.now();
+        const pairedFrame = await render(highRadiusFrame!, 'webgpu', width, height, false, 'paired');
+        const pairedRenderMs = performance.now() - pairedStarted;
+        if (pairedFrame.backend !== 'webgpu') throw new Error(`Paired blur GPU frame fell back: ${pairedFrame.backendReason ?? 'unknown reason'}`);
+        const pairedPixels = canvas.getContext('2d')!.getImageData(0, 0, width, height).data.slice();
+        const halfStarted = performance.now();
+        const halfFrame = await render(highRadiusFrame!, 'webgpu', width, height, false, 'half-resolution');
+        const halfResolutionRenderMs = performance.now() - halfStarted;
+        if (halfFrame.backend !== 'webgpu') throw new Error(`Half-resolution blur GPU frame fell back: ${halfFrame.backendReason ?? 'unknown reason'}`);
+        const halfPixels = canvas.getContext('2d')!.getImageData(0, 0, width, height).data.slice();
+        const parity = {
+          baseline: metrics(baselinePixels, cpuPixels),
+          paired: metrics(pairedPixels, cpuPixels),
+          halfResolution: metrics(halfPixels, cpuPixels),
+          pairedVsBaseline: metrics(pairedPixels, baselinePixels),
+          halfVsBaseline: metrics(halfPixels, baselinePixels)
+        };
+        return { cpuBackend: cpuFrame.backend, effects: baselineFrame.debugGpuEffects, pairedEffects: pairedFrame.debugGpuEffects, halfEffects: halfFrame.debugGpuEffects, baselineRenderMs, pairedRenderMs, halfResolutionRenderMs, readbackBatchParity: baselineFrame.readbackBatchParity, legacyGpuParity: baselineFrame.legacyGpuParity, pairedPass: parity.paired.pixelsOverTwo === 0, halfResolutionPass: parity.halfResolution.pixelsOverTwo === 0, ...parity };
+      };
+      blurParity = { frameIndex: highRadiusFrame, scanFrames, detectedEffects: highRadiusEffects, at320x180: await measureBlurModes(320, 180), at1920x1080: await measureBlurModes(1920, 1080) };
     }
     const hudImage = canvas.toDataURL('image/png').split(',')[1];
     const client = {
@@ -170,6 +368,26 @@ async function run() {
         }
       }
     }
+    const sustainedStart = performance.now();
+    const sustainedFrameTimes: number[] = [];
+    let sustainedAdapter: string | undefined;
+    for (let index = 0; index < 600; index++) {
+      const frame = await render(index, gpuBlocked ? 'cpu' : 'webgpu');
+      if (frame.timings) sustainedFrameTimes.push(frame.timings.evaluationMs + frame.timings.rasterMs);
+      sustainedAdapter ??= frame.adapterInfo;
+    }
+    const sustainedElapsedMs = performance.now() - sustainedStart;
+    sustainedFrameTimes.sort((a, b) => a - b);
+    const percentile = (values: number[], p: number) => values[Math.min(values.length - 1, Math.ceil(values.length * p) - 1)];
+    const sustainedPreview = { frames: 600, elapsedMs: sustainedElapsedMs, fps: 600000 / sustainedElapsedMs, evaluationRasterP50Ms: percentile(sustainedFrameTimes, 0.5), evaluationRasterP95Ms: percentile(sustainedFrameTimes, 0.95), adapter: sustainedAdapter };
+    const seekTimes: number[] = [];
+    for (const frameIndex of [510, 120, 480, 240, 540, 60, 420, 180, 300, 0]) {
+      const started = performance.now();
+      await render(frameIndex, gpuBlocked ? 'cpu' : 'webgpu');
+      seekTimes.push(performance.now() - started);
+    }
+    seekTimes.sort((a, b) => a - b);
+    const seekLatency = { samples: seekTimes.length, p50Ms: percentile(seekTimes, 0.5), p95Ms: percentile(seekTimes, 0.95) };
     let deviceLossFallback;
     if (!gpuBlocked) {
       await rpc('lose_device');
@@ -192,7 +410,21 @@ async function run() {
     source.muted = true;
     source.src = URL.createObjectURL(video.blob);
     document.body.append(source);
-    await new Promise<void>((resolve, reject) => { source.onloadeddata = () => resolve(); source.onerror = () => reject(new Error('Browser could not decode exported WebM.')); });
+    let mediaTimeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const firstFrame = new Promise<void>((resolve, reject) => {
+        source.onloadeddata = () => resolve();
+        source.onerror = () => reject(new Error(`Browser could not decode exported WebM (readyState=${source.readyState}, networkState=${source.networkState}, mediaError=${source.error?.code ?? 'none'}).`));
+      });
+      await Promise.race([
+        Promise.all([source.play(), firstFrame]),
+        new Promise<never>((_, reject) => {
+          mediaTimeout = setTimeout(() => reject(new Error(`Timed out decoding exported WebM (readyState=${source.readyState}, networkState=${source.networkState}, mediaError=${source.error?.code ?? 'none'}).`)), 15000);
+        })
+      ]);
+    } finally {
+      if (mediaTimeout) clearTimeout(mediaTimeout);
+    }
     source.currentTime = 1;
     await new Promise<void>((resolve) => { source.onseeked = () => resolve(); });
     const decodedCanvas = new OffscreenCanvas(320, 180);
@@ -216,7 +448,8 @@ async function run() {
       await exportOffline({ client, canvas, width: 320, height: 180, fps: 60, start: 0, end: 10, bitrate: 2000000, bgmOffset, bgmVolume: 1, sfxVolume: 0, signal: abort.signal, render, progress: () => abort.abort() });
     } catch { cancelled = abort.signal.aborted; }
     await render(0);
-    return { browser: navigator.userAgent, comparisons, gpu: { adapter: gpuAdapter, blocked: gpuBlocked, comparisons: gpuComparisons, deviceLossFallback, export:gpuExport }, mvBackend, hudComparisons, benchmarks, longSeekCancelled, video: { bytes: video.blob.size, frames: video.frames, duration: video.duration, codec: video.codec, audio: video.audio, warnings: video.warnings, bgmOffset, exportMs, decodedWidth: source.videoWidth, decodedHeight: source.videoHeight, decodedDuration: source.duration, nonBlackPixels }, trimmedVideo: { frames: trimmed.frames, duration: trimmed.duration, audio: trimmed.audio }, syncVideo: { frames: sync.frames, duration: sync.duration, expectedPulseStart: 0.15, expectedPulseEnd: 0.25 }, cancelledAndRecovered: cancelled, encoded, encodedTrim: await base64(trimmed.blob), encodedSync: await base64(sync.blob), encodedGpu, hudImage };
+    const heap = await rpc('memory_info') as { wasmBytes?: number };
+    return { browser: navigator.userAgent, coldStartMs, heap: { wasmBytes: heap.wasmBytes, jsHeapBytes: (performance as unknown as { memory?: { usedJSHeapSize: number } }).memory?.usedJSHeapSize }, sustainedPreview, seekLatency, comparisons, gpu: { adapter: gpuAdapter, blocked: gpuBlocked, comparisons: gpuComparisons, deviceLossFallback, export:gpuExport }, mvBackend, hudComparisons, blurParity, benchmarks, longSeekCancelled, video: { bytes: video.blob.size, frames: video.frames, duration: video.duration, codec: video.codec, audio: video.audio, warnings: video.warnings, bgmOffset, exportMs, exportFps: video.frames * 1000 / exportMs, decodedWidth: source.videoWidth, decodedHeight: source.videoHeight, decodedDuration: source.duration, nonBlackPixels }, trimmedVideo: { frames: trimmed.frames, duration: trimmed.duration, audio: trimmed.audio }, syncVideo: { frames: sync.frames, duration: sync.duration, expectedPulseStart: 0.15, expectedPulseEnd: 0.25 }, cancelledAndRecovered: cancelled, encoded, encodedTrim: await base64(trimmed.blob), encodedSync: await base64(sync.blob), encodedGpu, hudImage };
   } finally { worker.terminate(); }
 }
 

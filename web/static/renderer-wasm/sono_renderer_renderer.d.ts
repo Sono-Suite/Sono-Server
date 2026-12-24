@@ -13,10 +13,15 @@ export class RendererSession {
     engine_configuration_json(): string;
     evaluate_frame(frame_index: number, fps: number, width: number, height: number): void;
     frame_audio_events_json(): string;
+    frame_scheduled_life_changes_json(): string;
     frame_summary_json(): string;
+    gpu_frame_binary_json(): string;
     gpu_frame_json(): string;
+    gpu_instance_data_len(): number;
+    gpu_instance_data_ptr(): number;
     load_engine(bytes: Uint8Array): void;
     load_level(bytes: Uint8Array): void;
+    load_next_sekai_skin(bytes: Uint8Array): void;
     load_presentation(bytes: Uint8Array): void;
     load_resources(bytes: Uint8Array): void;
     load_resources_with_skin_name(bytes: Uint8Array, skin_name: string): void;
@@ -25,6 +30,7 @@ export class RendererSession {
     rasterize_last_frame(): Uint8Array;
     render_frame(frame_index: number, fps: number, width: number, height: number): Uint8Array;
     reset(): void;
+    set_diagnostics_enabled(enabled: boolean): void;
     set_engine_option_overrides_json(overrides_json: string): void;
     set_mv_follow_runtime_background(enabled: boolean): void;
     set_mv_frame_rgba(width: number, height: number, rgba: Uint8Array, brightness_percent: number): void;
@@ -47,10 +53,15 @@ export interface InitOutput {
     readonly renderersession_engine_configuration_json: (a: number) => [number, number, number, number];
     readonly renderersession_evaluate_frame: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly renderersession_frame_audio_events_json: (a: number) => [number, number, number, number];
+    readonly renderersession_frame_scheduled_life_changes_json: (a: number) => [number, number, number, number];
     readonly renderersession_frame_summary_json: (a: number) => [number, number, number, number];
+    readonly renderersession_gpu_frame_binary_json: (a: number) => [number, number, number, number];
     readonly renderersession_gpu_frame_json: (a: number) => [number, number, number, number];
+    readonly renderersession_gpu_instance_data_len: (a: number) => number;
+    readonly renderersession_gpu_instance_data_ptr: (a: number) => number;
     readonly renderersession_load_engine: (a: number, b: number, c: number) => [number, number];
     readonly renderersession_load_level: (a: number, b: number, c: number) => [number, number];
+    readonly renderersession_load_next_sekai_skin: (a: number, b: number, c: number) => [number, number];
     readonly renderersession_load_presentation: (a: number, b: number, c: number) => [number, number];
     readonly renderersession_load_resources: (a: number, b: number, c: number) => [number, number];
     readonly renderersession_load_resources_with_skin_name: (a: number, b: number, c: number, d: number, e: number) => [number, number];
@@ -59,6 +70,7 @@ export interface InitOutput {
     readonly renderersession_rasterize_last_frame: (a: number) => [number, number, number, number];
     readonly renderersession_render_frame: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly renderersession_reset: (a: number) => void;
+    readonly renderersession_set_diagnostics_enabled: (a: number, b: number) => void;
     readonly renderersession_set_engine_option_overrides_json: (a: number, b: number, c: number) => [number, number];
     readonly renderersession_set_mv_follow_runtime_background: (a: number, b: number) => [number, number];
     readonly renderersession_set_mv_frame_rgba: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];

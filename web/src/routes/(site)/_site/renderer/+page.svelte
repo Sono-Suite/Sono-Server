@@ -2,6 +2,15 @@
   import { base } from '$app/paths';
   import { onMount } from 'svelte';
   import { RendererWorkerClient, type RendererSummary, type RenderedPixels } from '$lib/renderer/client';
+  import {
+    checkForNseUpdates,
+    loadBundledNseAssets,
+    loadBundledPresentationAsset,
+    resetBundledSkinOverride,
+    updateNextSekaiSkin,
+    type NseDefaultsVersions,
+    type NseUpdateCheckResult
+  } from '$lib/renderer/bundled-assets';
   import { WatchEffectPlayer } from '$lib/renderer/audio-effects';
   import { exportManager } from '$lib/renderer/export-manager';
   import { exportPresets, type ExportSettings, type ExportTelemetry, type ExportResult } from '$lib/renderer/export-types';
@@ -24,6 +33,20 @@
   let audioPlayer = $state<HTMLAudioElement | undefined>(undefined);
   let client: RendererWorkerClient | undefined;
   let engineFile = $state<File | null>(null);
+  let bundledEngineFile = $state<File | null>(null);
+  let bundledSkinFile = $state<File | null>(null);
+  let bundledDefaultsFile = $state<File | null>(null);
+  let bundledEngineVersion = $state('');
+  let bundledSkinVersion = $state<number | null>(null);
+  let bundledDefaultsVersions = $state<NseDefaultsVersions | null>(null);
+  let bundledSkinSource = $state<'bundled' | 'updated-cache'>('bundled');
+  let updateChecking = $state(false);
+  let skinUpdating = $state(false);
+  let updateStatus = $state('');
+  let updateCheck = $state<NseUpdateCheckResult | null>(null);
+  let bundledPresentationFile = $state<File | null>(null);
+  let bundledPresentationPromise: Promise<File> | null = null;
+  let engineSelectionGeneration = 0;
   let levelFile = $state<File | null>(null);
   let resourcesFile = $state<File | null>(null);
   let skinName = $state('');
@@ -47,7 +70,7 @@
   let frameTimings = $state<RenderedPixels['timings']>();
   let audioFile = $state<File | null>(null);
   let audioUrl = $state<string | null>(null);
-  let status = $state('Select an engine package, LevelData file, and SCP resource archive.');
+  let status = $state('Choose a Level to begin.');
   let error = $state('');
   let busy = $state(false);
   let playing = $state(false);
@@ -69,6 +92,7 @@
   let leadIn = $state(0);
   let endingTail = $state(2);
   let exportTelemetry = $state<ExportTelemetry>();
+  let exportOptionsOpen = $state(false);
   let lastExport = $state<ExportResult>();
   let streamToFile = $state(false);
   let frameGeneration = 0;
@@ -82,7 +106,9 @@
   let bgmOffset = $state(0);
   let engineOptions = $state<EngineOption[]>([]);
   let optionValues = $state<number[]>([]);
+  let engineOptionsLoading = $state(false);
   let configuredEngineFile = $state<File | null>(null);
+  let resourcesInput: HTMLInputElement | null = null;
   let summary = $state<RendererSummary | null>(null);
   let loadedFiles: LoadedFiles | null = null;
   let playbackRun = 0;
@@ -101,17 +127,20 @@
       }
     } catch { /* An invalid preference does not prevent the renderer from opening. */ }
     client = new RendererWorkerClient(base);
+    void loadBundledNse(engineSelectionGeneration);
     client.onProgress = ({ frameIndex, target }) => { status = `Replaying Watch: frame ${frameIndex} of ${target}…`; };
     client.ready
-      .then(() => { if (!exportManager.state.running && !exportManager.state.result) status = 'WebAssembly renderer ready. Files stay in this browser.'; })
+      .then(() => { if (!exportManager.state.running && !exportManager.state.result && !bundledEngineFile) status = 'Ready. Files stay in your browser.'; })
       .catch((reason: unknown) => {
         error = messageOf(reason);
         status = 'Renderer initialization failed.';
       });
     const unsubscribe = exportManager.subscribe((job) => {
+      const hasNewResult = Boolean(job.result && !lastExport);
       lastExport = job.result;
       const wasExporting = exporting;
       exporting = job.running;
+      if ((job.running && !wasExporting) || hasNewResult) exportOptionsOpen = true;
       if (job.running) { busy = true; exportTelemetry = job.telemetry; if (job.telemetry) status = `${job.telemetry.phase}: workflow step ${job.telemetry.workflowStep}/${job.telemetry.workflowSteps}; rendered ${job.telemetry.frames}/${job.telemetry.totalFrames} frames`; }
       else if (wasExporting) { busy = false; if (job.error) error = job.error; }
       if (job.result) { exportTelemetry = job.result.telemetry; status = `Saved offline ${job.result.extension === 'webm' ? 'WebM' : 'MP4'}: ${job.result.frames} frames, ${job.result.duration.toFixed(3)} seconds.`; }
@@ -130,9 +159,195 @@
   function chooseFile(event: Event, kind: 'engine' | 'level' | 'resources') {
     const input = event.currentTarget as HTMLInputElement;
     const file = input.files?.[0] ?? null;
-    if (kind === 'engine') engineFile = file;
+    if (kind === 'engine') {
+      engineSelectionGeneration += 1;
+      engineFile = file;
+      engineOptions = [];
+      optionValues = [];
+      configuredEngineFile = null;
+      if (file) void loadSelectedEngineOptions(file, engineSelectionGeneration);
+    }
     if (kind === 'level') levelFile = file;
     if (kind === 'resources') resourcesFile = file;
+    loadedFiles = null;
+    error = '';
+    summary = null;
+  }
+
+  function effectivePresentationFile(): File | null {
+    if (presentationFile) return presentationFile;
+    return engineFile && engineFile === bundledEngineFile ? bundledPresentationFile : null;
+  }
+
+  function effectiveResourcesFile(): File | null {
+    if (resourcesFile) return resourcesFile;
+    return engineFile && engineFile === bundledEngineFile ? bundledDefaultsFile : null;
+  }
+
+  async function loadBundledNse(selectionGeneration: number) {
+    try {
+      if (!client) throw new Error('renderer worker is not available');
+      const assets = await loadBundledNseAssets(base);
+      await client.loadNextSekaiSkin(assets.skinFile);
+      bundledSkinFile = assets.skinFile;
+      bundledDefaultsFile = assets.defaultsFile;
+      bundledEngineFile = assets.engineFile;
+      bundledEngineVersion = assets.engineVersion;
+      bundledSkinVersion = assets.skinVersion;
+      bundledDefaultsVersions = assets.defaultsVersions;
+      bundledSkinSource = assets.skinSource;
+      if (selectionGeneration === engineSelectionGeneration && !engineFile) {
+        engineFile = assets.engineFile;
+        await loadSelectedEngineOptions(assets.engineFile, selectionGeneration);
+        if (selectionGeneration !== engineSelectionGeneration || engineFile !== assets.engineFile) return;
+        error = '';
+        const sourceLabel = assets.skinSource === 'updated-cache' ? 'cached update' : 'bundled';
+        const defaultsLabel = assets.defaultsFile ? ', SFX/particles/background' : '';
+        status = `Verified bundled Next SEKAI Engine ${assets.engineVersion}, NxSk item v${assets.skinVersion} (${sourceLabel})${defaultsLabel}.`;
+      }
+    } catch (reason) {
+      if (selectionGeneration === engineSelectionGeneration && !engineFile) {
+        error = `The bundled Next SEKAI engine and skin could not be loaded or verified (${messageOf(reason)}). Choose an external engine ZIP to continue.`;
+      }
+    }
+  }
+
+  async function loadSelectedEngineOptions(file: File, selectionGeneration: number) {
+    if (!client) return;
+    engineOptionsLoading = true;
+    try {
+      await client.ready;
+      await client.loadEngine(file);
+      const options = parseEngineOptions(await client.engineConfiguration());
+      if (selectionGeneration !== engineSelectionGeneration || engineFile !== file) return;
+      engineOptions = options;
+      optionValues = options.map((option) => option.def);
+      configuredEngineFile = file;
+      await saveOptionValues();
+    } catch (reason) {
+      if (selectionGeneration === engineSelectionGeneration && engineFile === file) {
+        engineOptions = [];
+        configuredEngineFile = null;
+        error = `Could not load engine settings (${messageOf(reason)}).`;
+      }
+    } finally {
+      if (selectionGeneration === engineSelectionGeneration && engineFile === file) engineOptionsLoading = false;
+    }
+  }
+
+  async function handleCheckForUpdates() {
+    if (updateChecking || skinUpdating) return;
+    updateChecking = true;
+    updateStatus = 'Checking npm registry and Sonolus server for updates…';
+    try {
+      const result = await checkForNseUpdates(base);
+      updateCheck = result;
+      const parts: string[] = [];
+      if (result.engine.ok) {
+        if (result.engine.updateAvailable) {
+          parts.push(`Engine update available: ${result.engine.localVersion ?? 'unknown'} → ${result.engine.latestVersion}.`);
+        } else {
+          parts.push(`Engine ${result.engine.localVersion ?? result.engine.latestVersion} is up to date.`);
+        }
+      } else {
+        parts.push(
+          result.engine.corsOrNetworkError
+            ? 'Engine check unavailable (offline or blocked by CORS).'
+            : `Engine check failed: ${result.engine.error}.`
+        );
+      }
+      if (result.skin.ok) {
+        if (result.skin.updateAvailable) {
+          const reason = result.skin.localVersion !== null && result.skin.remoteVersion === result.skin.localVersion
+            ? 'content hashes changed'
+            : `v${result.skin.localVersion ?? '?'} → v${result.skin.remoteVersion}`;
+          parts.push(`Skin update available (${reason}).`);
+        } else {
+          parts.push(`Skin v${result.skin.localVersion ?? result.skin.remoteVersion} is up to date.`);
+        }
+      } else {
+        parts.push(
+          result.skin.corsOrNetworkError
+            ? 'Skin check unavailable (offline or blocked by CORS).'
+            : `Skin check failed: ${result.skin.error}.`
+        );
+      }
+      updateStatus = parts.join(' ');
+    } finally {
+      updateChecking = false;
+    }
+  }
+
+  async function handleUpdateSkin() {
+    if (skinUpdating || updateChecking) return;
+    skinUpdating = true;
+    updateStatus = 'Downloading and SHA-1 verifying updated Next SEKAI Skin…';
+    try {
+      const updated = await updateNextSekaiSkin(base);
+      if (client) await client.loadNextSekaiSkin(updated.skinFile);
+      bundledSkinFile = updated.skinFile;
+      bundledSkinVersion = updated.version;
+      bundledSkinSource = 'updated-cache';
+      updateCheck = updateCheck
+        ? {
+            ...updateCheck,
+            skin: {
+              ...updateCheck.skin,
+              localVersion: updated.version,
+              hashesMatch: true,
+              updateAvailable: false
+            }
+          }
+        : null;
+      loadedFiles = null;
+      updateStatus = `Updated and verified Next SEKAI Skin v${updated.version} (stored offline in browser cache).`;
+    } catch (reason) {
+      updateStatus = `Skin update failed (${messageOf(reason)}). Pre-bundled skin remains active.`;
+    } finally {
+      skinUpdating = false;
+    }
+  }
+
+  async function handleResetSkinToBundled() {
+    if (skinUpdating || updateChecking) return;
+    skinUpdating = true;
+    updateStatus = 'Restoring pre-bundled Next SEKAI Skin…';
+    try {
+      await resetBundledSkinOverride(base);
+      await loadBundledNse(engineSelectionGeneration);
+      updateCheck = null;
+      loadedFiles = null;
+      updateStatus = `Reset to pre-bundled Next SEKAI Skin${bundledSkinVersion ? ` v${bundledSkinVersion}` : ''}.`;
+    } catch (reason) {
+      updateStatus = `Could not reset skin override (${messageOf(reason)}).`;
+    } finally {
+      skinUpdating = false;
+    }
+  }
+
+  async function loadBundledPresentation(): Promise<File> {
+    if (bundledPresentationFile) return bundledPresentationFile;
+    if (bundledPresentationPromise) return bundledPresentationPromise;
+    if (!bundledEngineFile || engineFile !== bundledEngineFile) throw new Error('The bundled presentation pack is only the default for the bundled Next SEKAI Engine.');
+    const promise = loadBundledPresentationAsset(base).then((asset) => asset.presentationFile);
+    bundledPresentationPromise = promise;
+    try {
+      bundledPresentationFile = await promise;
+      return bundledPresentationFile;
+    } catch (reason) {
+      bundledPresentationPromise = null;
+      throw reason;
+    }
+  }
+
+  function useBundledNse() {
+    if (!bundledEngineFile || !bundledSkinFile) return;
+    engineSelectionGeneration += 1;
+    engineFile = bundledEngineFile;
+    engineOptions = [];
+    optionValues = [];
+    configuredEngineFile = null;
+    void loadSelectedEngineOptions(bundledEngineFile, engineSelectionGeneration);
     loadedFiles = null;
     error = '';
     summary = null;
@@ -143,6 +358,15 @@
     audioFile = input.files?.[0] ?? null;
     if (audioUrl) URL.revokeObjectURL(audioUrl);
     audioUrl = audioFile ? URL.createObjectURL(audioFile) : null;
+    error = '';
+  }
+
+  function clearResourceOverrides() {
+    resourcesFile = null;
+    if (resourcesInput) resourcesInput.value = '';
+    skinName = '';
+    loadedFiles = null;
+    summary = null;
     error = '';
   }
 
@@ -160,7 +384,7 @@
 
   function refreshMvPreview() {
     persistMvSettings();
-    if (engineFile && levelFile && resourcesFile && !busy && !playing) void renderFrame();
+    if (engineFile && levelFile && effectiveResourcesFile() && !busy && !playing) void renderFrame();
   }
 
   async function ensureMvConfigured() {
@@ -195,36 +419,49 @@
   }
 
   async function ensureFilesLoaded() {
-    if (!client || !engineFile || !levelFile || !resourcesFile) {
+    const activeResources = effectiveResourcesFile();
+    if (!client || !engineFile || !levelFile || !activeResources) {
       throw new Error('Choose an engine package, LevelData file, and SCP resource archive first.');
     }
-    const unchanged = (
-      loadedFiles?.engine === engineFile &&
-      loadedFiles.level === levelFile &&
-      loadedFiles.resources === resourcesFile &&
-      loadedFiles.skinName === skinName.trim()
-    );
+    const normalizedSkinName = skinName.trim();
+    const engineChanged = loadedFiles?.engine !== engineFile;
+    const levelChanged = engineChanged || loadedFiles?.level !== levelFile;
+    const resourcesChanged = engineChanged || loadedFiles?.resources !== activeResources || loadedFiles?.skinName !== normalizedSkinName;
 
-    if (!unchanged) {
-    status = 'Loading selected files into the local renderer...';
-    await client.loadEngine(engineFile);
-    if (configuredEngineFile !== engineFile) {
-      engineOptions = parseEngineOptions(await client.engineConfiguration());
-      optionValues = engineOptions.map((option) => option.def);
-      configuredEngineFile = engineFile;
+    if (engineChanged || levelChanged || resourcesChanged) {
+      status = 'Loading selected files into the local renderer...';
+      if (engineChanged && configuredEngineFile !== engineFile) {
+        await client.loadEngine(engineFile);
+        if (configuredEngineFile !== engineFile) {
+          engineOptions = parseEngineOptions(await client.engineConfiguration());
+          optionValues = engineOptions.map((option) => option.def);
+          configuredEngineFile = engineFile;
+        }
+      }
+      if (levelChanged) {
+        await client.loadLevel(levelFile);
+      }
+      if (resourcesChanged) {
+        await client.loadResources(activeResources, normalizedSkinName);
+      }
+      if (engineChanged) {
+        await saveOptionValues();
+      }
+      if (levelChanged) {
+        bgmOffset = await client.bgmOffsetSeconds();
+      }
+      loadedFiles = { engine: engineFile, level: levelFile, resources: activeResources, skinName: normalizedSkinName };
     }
-    await client.loadLevel(levelFile);
-    await client.loadResources(resourcesFile, skinName.trim());
-    await saveOptionValues();
-    bgmOffset = await client.bgmOffsetSeconds();
-    loadedFiles = { engine: engineFile, level: levelFile, resources: resourcesFile, skinName: skinName.trim() };
+    let activePresentation = presentationFile;
+    if (!activePresentation && bundledEngineFile && engineFile === bundledEngineFile) {
+      activePresentation = await loadBundledPresentation();
     }
-    if (presentationFile && loadedPresentation !== presentationFile) {
-      status = 'Loading local presentation assets…';
-      await client.loadPresentation(presentationFile);
-      loadedPresentation = presentationFile;
+    if (activePresentation && loadedPresentation !== activePresentation) {
+      status = activePresentation === bundledPresentationFile ? 'Loading bundled Next SEKAI presentation assets…' : 'Loading local presentation assets…';
+      await client.loadPresentation(activePresentation);
+      loadedPresentation = activePresentation;
     }
-    if (loadedPresentation) await client.setPresentationOptions(!!presentationFile && hudEnabled, animateScore, Number(presentationDuration));
+    if (loadedPresentation) await client.setPresentationOptions(!!activePresentation && hudEnabled, animateScore, Number(presentationDuration));
   }
 
   async function drawFrame(
@@ -283,7 +520,7 @@
   }
 
   async function renderFrame() {
-    if (busy || playing) return;
+    if (busy || playing || engineOptionsLoading) return;
     busy = true;
     error = '';
     try {
@@ -323,7 +560,7 @@
       audioPlayer?.pause();
       return;
     }
-    if (busy) return;
+    if (busy || engineOptionsLoading) return;
     try {
       validateRenderSettings();
     } catch (reason) {
@@ -444,8 +681,10 @@
   }
 
   async function exportVideo() {
+    if (engineOptionsLoading) return;
     if (exportMode === 'recording') return recordVideo();
-    if (busy || !engineFile || !levelFile || !resourcesFile) return;
+    const activeResources = effectiveResourcesFile();
+    if (busy || !engineFile || !levelFile || !activeResources) return;
     busy = true;
     exporting = true;
     error = '';
@@ -459,7 +698,12 @@
       }
       validateRenderSettings();
       if (mvEnabled && !mvFile && !mvUrl.trim()) throw new Error('MV is enabled. Choose a local video file or enter a remote CORS-enabled video URL.');
-      const result = await exportManager.start({ engine: engineFile, level: levelFile, resources: resourcesFile, skinName: skinName.trim(), bgm: audioFile, presentation: presentationFile, mv: mvFile, mvUrl: mvFile ? undefined : mvUrl.trim() || undefined }, {
+      let activePresentation = presentationFile;
+      if (!activePresentation && bundledEngineFile && engineFile === bundledEngineFile) {
+        activePresentation = await loadBundledPresentation();
+      }
+      const usingBundledNse = Boolean(bundledEngineFile && engineFile === bundledEngineFile);
+      const result = await exportManager.start({ engine: engineFile, level: levelFile, resources: activeResources, skinName: skinName.trim(), nextSekaiSkin: usingBundledNse ? bundledSkinFile : null, nextSekaiDefaults: usingBundledNse ? bundledDefaultsFile : null, bgm: audioFile, presentation: activePresentation, mv: mvFile, mvUrl: mvFile ? undefined : mvUrl.trim() || undefined }, {
         width, height, fps, container: exportContainer, videoCodec: exportCodec, pipeline: exportPipeline,
         start: Number(exportStart), end: Number(exportEnd), bitrate: Number(exportBitrate), audioBitrate: Number(exportAudioBitrate),
         hardwareAcceleration: exportHardware, audio: exportAudio, hud: hudEnabled, animateScore, presentationDuration,
@@ -689,8 +933,16 @@
   }
 
   function engineOptionLabel(option: EngineOption, index: number): string {
+    if (isNoteSpeedOption(option)) return 'Note speed (engine)';
     const label = localizeOptionText(option.title) || localizeOptionText(option.name);
     return label ? label.replace(/^#(?!#)/, '').replaceAll('_', ' ') : `Engine option ${index + 1}`;
+  }
+
+  function isNoteSpeedOption(option: EngineOption): boolean {
+    return [option.title, option.name].some((value) => {
+      const label = localizeOptionText(value).toLowerCase().replace(/[^a-z0-9]/g, '');
+      return label === 'notespeed';
+    });
   }
 
   function optionValueLabel(value: unknown): string {
@@ -713,112 +965,129 @@
 
 <main class="flex w-full justify-center p-[clamp(1rem,4vw,3rem)] text-slate-900 dark:text-slate-100">
   <section class="w-full max-w-6xl rounded-3xl border border-sky-900/15 bg-white/90 p-[clamp(1.25rem,3vw,2.5rem)] shadow-2xl backdrop-blur-md dark:border-sky-100/20 dark:bg-slate-950/90">
-    <p class="mb-2 text-xs font-bold uppercase tracking-widest text-cyan-800 dark:text-cyan-300">Sono-Renderer · local preview</p>
-    <h1 class="m-0 text-4xl font-bold sm:text-5xl">Browser Renderer</h1>
-    <p class="max-w-3xl leading-relaxed text-slate-600 dark:text-slate-300">
-      Choose local Sonolus files to run the Watch interpreter and render locally in a Web Worker.
-      Rendering does not upload your files or call a renderer API.
+    <p class="mb-2 text-xs font-bold uppercase tracking-widest text-cyan-800 dark:text-cyan-300">Sono-Renderer</p>
+    <h1 class="m-0 text-4xl font-bold sm:text-5xl">Quick Render</h1>
+    <p class="max-w-3xl text-slate-600 dark:text-slate-300">
+      Choose a level to preview or export. The built-in engine, skin, resources, and HUD are ready; files stay in your browser.
     </p>
-    
-    <a class="max-w-3xl leading-relaxed text-slate-600 dark:text-slate-300 hover:text-cyan-800 dark:hover:text-cyan-300"
-    href="https://nexint.ca/charts">
-      Credit to Nexint is required when using this renderer.
-      Probably won't be enforced though :P
-    </a>
-
-    <a class="max-w-3xl leading-relaxed text-slate-600 dark:text-slate-300 hover:text-cyan-800 dark:hover:text-cyan-300"
-    href="https://files.nexint.ca/share/mei2S15D">
-      Engine files and skin are here, if not already pre-bundled.
-    </a>
+    <p class="m-0 text-sm text-slate-600 dark:text-slate-300"><a class="underline" href="https://nexint.ca/charts">renderer by nexint, credit is appreciated</a></p>
 
     <div class="my-8 grid gap-4">
+      <details class="rounded-xl border border-slate-300 p-4 dark:border-slate-700" open={Boolean((engineFile && engineFile !== bundledEngineFile) || updateStatus)}>
+        <summary class="cursor-pointer font-semibold">Engine and skin <span class="ml-2 text-sm font-normal text-slate-500">Built-in Next SEKAI ready</span></summary>
+        <p class="mt-2 text-sm text-slate-600 dark:text-slate-300">Use the bundled setup or choose custom engine files. <a class="underline" href="https://files.nexint.ca/share/mei2S15D">Get Next SEKAI files</a>.</p>
       <label class="grid gap-2 font-semibold">
         <span>Engine package</span>
         <input class="w-full rounded-lg border border-slate-400 bg-white p-3 dark:bg-slate-900" type="file" accept=".zip,.engine,application/zip" onchange={(event) => chooseFile(event, 'engine')} disabled={busy} />
         <small class="break-all text-sm font-normal text-slate-600 dark:text-slate-300">{engineFile?.name ?? 'ZIP containing EngineWatchData and EngineConfiguration'}</small>
       </label>
+      <div class="flex flex-wrap items-center gap-3">
+        <button class="min-h-10 rounded-lg border border-cyan-900 px-4 py-2 font-semibold text-cyan-950 disabled:cursor-wait disabled:opacity-50 dark:border-cyan-200 dark:text-cyan-100" onclick={useBundledNse} disabled={!bundledEngineFile || busy}>Use bundled Next SEKAI engine</button>
+        <button class="min-h-10 rounded-lg border border-slate-400 px-4 py-2 font-semibold text-slate-800 disabled:cursor-wait disabled:opacity-50 dark:border-slate-600 dark:text-slate-200" onclick={handleCheckForUpdates} disabled={busy || updateChecking || skinUpdating}>
+          {updateChecking ? 'Checking…' : 'Check for NSE / Skin updates'}
+        </button>
+        {#if updateCheck?.skin.ok && updateCheck.skin.updateAvailable}
+          <button class="min-h-10 rounded-lg border border-emerald-700 bg-emerald-50 px-4 py-2 font-semibold text-emerald-950 disabled:cursor-wait disabled:opacity-50 dark:border-emerald-400 dark:bg-emerald-950/40 dark:text-emerald-100" onclick={handleUpdateSkin} disabled={busy || skinUpdating || updateChecking}>
+            {skinUpdating ? 'Updating Skin…' : `Update Skin${updateCheck.skin.remoteVersion ? ` (v${updateCheck.skin.remoteVersion})` : ''}`}
+          </button>
+        {/if}
+        {#if bundledSkinSource === 'updated-cache'}
+          <button class="min-h-10 rounded-lg border border-amber-700 px-4 py-2 font-semibold text-amber-950 disabled:cursor-wait disabled:opacity-50 dark:border-amber-400 dark:text-amber-100" onclick={handleResetSkinToBundled} disabled={busy || skinUpdating || updateChecking}>
+            Reset to bundled
+          </button>
+        {/if}
+        {#if bundledEngineFile}
+          <small class="text-sm text-slate-600 dark:text-slate-300">
+            Active: {bundledEngineVersion ? `NSE ${bundledEngineVersion}` : bundledEngineFile.name}{bundledSkinVersion !== null ? ` · NxSk v${bundledSkinVersion} (${bundledSkinSource === 'updated-cache' ? 'cached update' : 'bundled'})` : ''}{bundledDefaultsVersions ? ` · Defaults (effects v${bundledDefaultsVersions.effects}, particles v${bundledDefaultsVersions.particles}, bg v${bundledDefaultsVersions.backgrounds})` : ''}
+          </small>
+        {/if}
+      </div>
+      {#if updateStatus}
+        <p class="m-0 text-sm text-slate-700 dark:text-slate-300" aria-live="polite">{updateStatus}</p>
+      {/if}
+      </details>
       <label class="grid gap-2 font-semibold">
-        <span>Level data</span>
+        <span>Level</span>
         <input class="w-full rounded-lg border border-slate-400 bg-white p-3 dark:bg-slate-900" type="file" accept=".json,.gz,.zip,application/json,application/zip" onchange={(event) => chooseFile(event, 'level')} disabled={busy} />
         <small class="break-all text-sm font-normal text-slate-600 dark:text-slate-300">{levelFile?.name ?? 'LevelData JSON, gzip JSON, or a level ZIP'}</small>
       </label>
+      <details class="rounded-xl border border-cyan-800/40 bg-cyan-50/40 p-4 dark:border-cyan-200/30 dark:bg-cyan-950/20" open={engineOptionsLoading || engineOptions.length > 0}>
+        <summary class="cursor-pointer font-semibold">Engine settings <span class="ml-2 text-sm font-normal text-slate-500">Note Speed and more</span></summary>
+        {#if engineFile && configuredEngineFile === engineFile && engineOptions.length > 0}
+          {@const noteSpeedIndex = engineOptions.findIndex(isNoteSpeedOption)}
+          {#if noteSpeedIndex >= 0 && engineOptions[noteSpeedIndex].type === 'slider'}
+            {@const noteSpeedOption = engineOptions[noteSpeedIndex]}
+            <label class="mt-3 grid gap-2 rounded-lg border border-cyan-800/30 bg-white p-3 dark:border-cyan-200/20 dark:bg-slate-950">
+              <span class="font-semibold">Note Speed (engine)</span>
+              <small class="text-sm font-normal text-slate-600 dark:text-slate-300">Controls chart note travel speed. Playback speed only changes preview timing and audio.</small>
+              <span class="flex items-center gap-3">
+                <input class="min-w-0 flex-1 accent-cyan-800" type="range" min={noteSpeedOption.min ?? 0} max={noteSpeedOption.max ?? 1} step={noteSpeedOption.step ?? 0.01} bind:value={optionValues[noteSpeedIndex]} onchange={saveOptionValues} disabled={busy} />
+                <output>{optionValues[noteSpeedIndex]}</output>
+              </span>
+              {#if noteSpeedOption.description}<small class="text-xs font-normal text-slate-600 dark:text-slate-300">{localizeOptionText(noteSpeedOption.description)}</small>{/if}
+            </label>
+          {/if}
+          <details class="mt-3 rounded-lg border border-slate-300 p-3 dark:border-slate-700">
+            <summary class="cursor-pointer font-semibold">Other engine options ({engineOptions.length - (noteSpeedIndex >= 0 && engineOptions[noteSpeedIndex].type === 'slider' ? 1 : 0)})</summary>
+            <div class="mt-3 grid gap-4 sm:grid-cols-2">
+              {#each engineOptions as option, index (index)}
+                {#if index !== noteSpeedIndex || option.type !== 'slider'}
+                  <label class="grid gap-2 rounded-lg bg-slate-50 p-3 dark:bg-slate-900">
+                    <span class="font-semibold">{engineOptionLabel(option, index)}</span>
+                    {#if option.type === 'toggle'}
+                      <span class="flex items-center gap-2">
+                        <input type="checkbox" checked={optionValues[index] !== 0} onchange={(event) => { optionValues[index] = event.currentTarget.checked ? 1 : 0; saveOptionValues(); }} disabled={busy} />
+                        <span>{optionValues[index] !== 0 ? 'On' : 'Off'}</span>
+                      </span>
+                    {:else if option.type === 'select' && option.values?.length}
+                      <select class="rounded-lg border border-slate-400 p-2 dark:bg-slate-950" bind:value={optionValues[index]} onchange={saveOptionValues} disabled={busy}>
+                        {#each option.values as value, valueIndex}<option value={valueIndex}>{optionValueLabel(value)}</option>{/each}
+                      </select>
+                    {:else if option.type === 'slider'}
+                      <span class="flex items-center gap-3">
+                        <input class="min-w-0 flex-1 accent-cyan-800" type="range" min={option.min ?? 0} max={option.max ?? 1} step={option.step ?? 0.01} bind:value={optionValues[index]} onchange={saveOptionValues} disabled={busy} />
+                        <output>{optionValues[index]}</output>
+                      </span>
+                    {:else}
+                      <input class="rounded-lg border border-slate-400 p-2 dark:bg-slate-950" type="number" min={option.min} max={option.max} step={option.step ?? 1} bind:value={optionValues[index]} onchange={saveOptionValues} disabled={busy} />
+                    {/if}
+                    {#if option.description}<small class="text-xs font-normal text-slate-600 dark:text-slate-300">{localizeOptionText(option.description)}</small>{/if}
+                  </label>
+                {/if}
+              {/each}
+            </div>
+          </details>
+          <p class="mb-0 mt-3 text-xs text-slate-600 dark:text-slate-300">Changes apply to the next preview render and to export.</p>
+        {:else if engineOptionsLoading}
+          <p class="mb-0 mt-2 text-sm text-slate-600 dark:text-slate-300" role="status">Loading selected engine settings. They will be ready before preview or export.</p>
+        {:else if engineFile && configuredEngineFile === engineFile}
+          <p class="mb-0 mt-2 text-sm text-slate-600 dark:text-slate-300">This engine has no named options.</p>
+        {:else}
+          <p class="mb-0 mt-2 text-sm text-slate-600 dark:text-slate-300">The bundled engine is selected automatically; its settings load as soon as the engine is ready.</p>
+        {/if}
+      </details>
+      <details class="rounded-xl border border-slate-300 p-4 dark:border-slate-700" open={Boolean(resourcesFile || skinName.trim())}>
+        <summary class="cursor-pointer font-semibold">Custom resources and engine options</summary>
       <label class="grid gap-2 font-semibold">
-        <span>Resource archive</span>
-        <input class="w-full rounded-lg border border-slate-400 bg-white p-3 dark:bg-slate-900" type="file" accept=".scp,.zip,application/zip" onchange={(event) => chooseFile(event, 'resources')} disabled={busy} />
-        <small class="break-all text-sm font-normal text-slate-600 dark:text-slate-300">{resourcesFile?.name ?? 'SCP archive with the selected engine skin and optional resources'}</small>
+        <span>Resource archive (optional override)</span>
+        <input bind:this={resourcesInput} class="w-full rounded-lg border border-slate-400 bg-white p-3 dark:bg-slate-900" type="file" accept=".scp,.zip,application/zip" onchange={(event) => chooseFile(event, 'resources')} disabled={busy} />
+        <small class="break-all text-sm font-normal text-slate-600 dark:text-slate-300">{resourcesFile?.name ?? (bundledDefaultsFile && engineFile === bundledEngineFile ? 'Using pre-bundled Next SEKAI SFX, particles, and background (choose an SCP to override)' : 'SCP archive with the selected engine skin and optional resources')}</small>
       </label>
+      {#if resourcesFile || skinName.trim()}<button type="button" class="justify-self-start rounded-lg border border-slate-400 px-3 py-2 text-sm" onclick={clearResourceOverrides} disabled={busy}>Use bundled / engine defaults</button>{/if}
       <label class="grid gap-2 font-semibold">
         <span>Skin resource name (optional)</span>
         <input class="w-full rounded-lg border border-slate-400 bg-white p-3 font-normal dark:bg-slate-900" type="text" bind:value={skinName} placeholder="Use the engine metadata default" disabled={busy} />
         <small class="text-sm font-normal text-slate-600 dark:text-slate-300">Enter a skin name when it differs from the engine default.</small>
       </label>
-      {#if engineFile && configuredEngineFile === engineFile && engineOptions.length > 0}
-        <details class="rounded-xl border border-slate-300 p-4 dark:border-slate-700">
-          <summary class="cursor-pointer font-semibold">Engine options ({engineOptions.length})</summary>
-          <div class="mt-4 grid gap-4 sm:grid-cols-2">
-            {#each engineOptions as option, index (index)}
-              <label class="grid gap-2 rounded-lg bg-slate-50 p-3 dark:bg-slate-900">
-                <span class="font-semibold">{engineOptionLabel(option, index)}</span>
-                {#if option.type === 'toggle'}
-                  <span class="flex items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={optionValues[index] !== 0}
-                      onchange={(event) => {
-                        optionValues[index] = event.currentTarget.checked ? 1 : 0;
-                        saveOptionValues();
-                      }}
-                      disabled={busy}
-                    />
-                    <span>{optionValues[index] !== 0 ? 'On' : 'Off'}</span>
-                  </span>
-                {:else if option.type === 'select' && option.values?.length}
-                  <select class="rounded-lg border border-slate-400 p-2 dark:bg-slate-950" bind:value={optionValues[index]} onchange={saveOptionValues} disabled={busy}>
-                    {#each option.values as value, valueIndex}
-                      <option value={valueIndex}>{optionValueLabel(value)}</option>
-                    {/each}
-                  </select>
-                {:else if option.type === 'slider'}
-                  <span class="flex items-center gap-3">
-                    <input
-                      class="min-w-0 flex-1 accent-cyan-800"
-                      type="range"
-                      min={option.min ?? 0}
-                      max={option.max ?? 1}
-                      step={option.step ?? 0.01}
-                      bind:value={optionValues[index]}
-                      onchange={saveOptionValues}
-                      disabled={busy}
-                    />
-                    <output>{optionValues[index]}</output>
-                  </span>
-                {:else}
-                  <input
-                    class="rounded-lg border border-slate-400 p-2 dark:bg-slate-950"
-                    type="number"
-                    min={option.min}
-                    max={option.max}
-                    step={option.step ?? 1}
-                    bind:value={optionValues[index]}
-                    onchange={saveOptionValues}
-                    disabled={busy}
-                  />
-                {/if}
-                {#if option.description}
-                  <small class="text-xs font-normal text-slate-600 dark:text-slate-300">{localizeOptionText(option.description)}</small>
-                {/if}
-              </label>
-            {/each}
-          </div>
-        </details>
-      {/if}
+      </details>
       <label class="grid gap-2 font-semibold">
-        <span>Background music (optional)</span>
+        <span>Music / BGM</span>
         <input class="w-full rounded-lg border border-slate-400 bg-white p-3 dark:bg-slate-900" type="file" accept="audio/*" onchange={chooseAudio} disabled={busy} />
-        <small class="break-all text-sm font-normal text-slate-600 dark:text-slate-300">{audioFile?.name ?? 'Select the chart audio file stored on this device'}</small>
+        <small class="break-all text-sm font-normal text-slate-600 dark:text-slate-300">{audioFile?.name ?? 'Optional'}</small>
       </label>
-      <section class="grid gap-3 rounded-xl border border-slate-300 p-4 dark:border-slate-700" aria-label="Music video background">
-        <h2 class="m-0 text-lg font-semibold">Music video background</h2>
+      <details class="rounded-xl border border-slate-300 p-4 dark:border-slate-700" open={Boolean(mvFile || mvUrl.trim() || mvEnabled)}>
+        <summary class="cursor-pointer font-semibold">Music video (optional)</summary>
+      <section class="mt-3 grid gap-3" aria-label="Music video background">
         <label class="grid gap-2 font-semibold">
           <span>Local MV video (optional)</span>
           <input class="w-full rounded-lg border border-slate-400 bg-white p-3 dark:bg-slate-900" type="file" accept="video/*,.mp4,.webm,.mov,.mkv" onchange={chooseMv} disabled={busy} />
@@ -836,18 +1105,22 @@
           <output>{Number(mvBrightness)}%</output>
         </label>
         <label class="flex min-h-11 items-center gap-3"><input type="checkbox" bind:checked={mvFollowRuntimeBackground} onchange={refreshMvPreview} disabled={busy || !mvEnabled} />Follow Watch Runtime Background rotation</label>
-        <p class="m-0 text-sm text-slate-600 dark:text-slate-300">MV frames follow chart timestamps. The video audio track is ignored. If the MV starts late or ends early, the Sonolus background is used outside its video timestamps.</p>
+        <p class="m-0 text-sm text-slate-600 dark:text-slate-300">Follows chart time. The video’s audio is ignored.</p>
       </section>
+      </details>
       <details class="rounded-xl border border-slate-300 p-4 dark:border-slate-700">
-        <summary class="cursor-pointer font-semibold">Presentation HUD and rendering backend</summary>
+        <summary class="cursor-pointer font-semibold">Presentation pack and rendering</summary>
         <div class="mt-4 grid gap-4 sm:grid-cols-2">
           <label class="grid gap-2 font-semibold"><span>Rendering backend</span><select class="min-h-11 rounded-lg border border-slate-400 bg-white p-3 dark:bg-slate-900" bind:value={backendMode} disabled={busy}><option value="auto">Automatic (WebGPU with CPU fallback)</option><option value="cpu">CPU</option><option value="webgpu">WebGPU (reports fallback if unavailable)</option></select></label>
-          <label class="grid gap-2 font-semibold"><span>Local presentation ZIP</span><input class="min-w-0 rounded-lg border border-slate-400 p-3 dark:bg-slate-900" type="file" accept=".zip" onchange={(event) => { presentationFile = event.currentTarget.files?.[0] ?? null; }} disabled={busy} /><small class="text-sm font-normal">Contains presentation-pack.json, PNG assets, and optionally ui-profile.json and an event track.</small></label>
-          <label class="flex min-h-11 items-center gap-3"><input type="checkbox" bind:checked={hudEnabled} disabled={busy || !presentationFile} />Show presentation HUD</label>
-          <label class="flex min-h-11 items-center gap-3"><input type="checkbox" bind:checked={animateScore} disabled={busy || !presentationFile} />Animate score transitions</label>
+          <label class="grid gap-2 font-semibold"><span>Presentation ZIP override</span><input class="min-w-0 rounded-lg border border-slate-400 p-3 dark:bg-slate-900" type="file" accept=".zip" onchange={(event) => { presentationFile = event.currentTarget.files?.[0] ?? null; }} disabled={busy} /><small class="text-sm font-normal">The pinned presentation pack is selected automatically with the bundled Next SEKAI Engine. Choose a ZIP to override it. Other engines keep their existing presentation selection.</small></label>
+          {#if presentationFile}<button type="button" class="justify-self-start rounded-lg border border-slate-400 px-3 py-2" onclick={() => { presentationFile = null; }} disabled={busy}>Use bundled/default presentation</button>{/if}
+          <label class="flex min-h-11 items-center gap-3"><input type="checkbox" bind:checked={hudEnabled} disabled={busy || !effectivePresentationFile()} />Show presentation HUD</label>
+          <label class="flex min-h-11 items-center gap-3"><input type="checkbox" bind:checked={animateScore} disabled={busy || !effectivePresentationFile()} />Animate score transitions</label>
           <label class="grid gap-2 font-semibold"><span>Presentation timeline length (seconds)</span><input class="min-w-0 rounded-lg border border-slate-400 p-3 dark:bg-slate-900" type="number" min="0.001" step="0.001" bind:value={presentationDuration} disabled={busy} /></label>
         </div>
       </details>
+      <details class="rounded-xl border border-slate-300 p-4 dark:border-slate-700">
+        <summary class="cursor-pointer font-semibold">Playback audio</summary>
       {#if audioUrl}
         <audio class="w-full" controls bind:this={audioPlayer} src={audioUrl}>
           Audio playback is not supported by this browser.
@@ -863,6 +1136,7 @@
         <input class="min-h-8 w-full accent-cyan-800" type="range" min="0" max="1" step="0.01" bind:value={sfxVolume} aria-label="Watch sound effects volume" disabled={busy} />
         <output>{Math.round(sfxVolume * 100)}%</output>
       </label>
+      </details>
     </div>
 
     <div class="my-5 grid gap-4 sm:grid-cols-4">
@@ -900,18 +1174,26 @@
     <input class="mb-4 w-full accent-cyan-800" type="range" min="0" max="1000000" step="1" bind:value={frameIndex} oninput={() => (summary = null)} onchange={seekToFrame} aria-label="Seek to frame" disabled={busy} />
 
     <div class="flex flex-wrap items-end gap-3">
-      <button class="min-h-11 rounded-lg border border-cyan-900 px-4 py-2 font-bold text-cyan-950 disabled:opacity-50 dark:border-cyan-200 dark:text-cyan-100" onclick={() => stepFrame(-1)} disabled={busy || !engineFile || !levelFile || !resourcesFile} aria-label="Step backward one frame">−1 frame</button>
-      <button class="min-h-11 rounded-lg bg-cyan-900 px-5 py-2 font-bold text-white disabled:cursor-wait disabled:opacity-50" onclick={renderFrame} disabled={(busy && !playing) || playing || !engineFile || !levelFile || !resourcesFile}>
+      <button class="min-h-11 rounded-lg border border-cyan-900 px-4 py-2 font-bold text-cyan-950 disabled:opacity-50 dark:border-cyan-200 dark:text-cyan-100" onclick={() => stepFrame(-1)} disabled={busy || !engineFile || !levelFile || !effectiveResourcesFile()} aria-label="Step backward one frame">−1 frame</button>
+      <button class="min-h-11 rounded-lg bg-cyan-900 px-5 py-2 font-bold text-white disabled:cursor-wait disabled:opacity-50" onclick={renderFrame} disabled={engineOptionsLoading || (busy && !playing) || playing || !engineFile || !levelFile || !effectiveResourcesFile()}>
         {busy && !playing ? 'Rendering...' : 'Render frame'}
       </button>
-      <button class="min-h-11 rounded-lg border border-cyan-900 px-5 py-2 font-bold text-cyan-950 disabled:opacity-50 dark:border-cyan-200 dark:text-cyan-100" onclick={togglePlayback} disabled={busy && !playing || !engineFile || !levelFile || !resourcesFile}>
+      <button class="min-h-11 rounded-lg border border-cyan-900 px-5 py-2 font-bold text-cyan-950 disabled:opacity-50 dark:border-cyan-200 dark:text-cyan-100" onclick={togglePlayback} disabled={engineOptionsLoading || busy && !playing || !engineFile || !levelFile || !effectiveResourcesFile()}>
         {playing ? 'Pause' : 'Play'}
       </button>
-      <button class="min-h-11 rounded-lg border border-cyan-900 px-4 py-2 font-bold text-cyan-950 disabled:opacity-50 dark:border-cyan-200 dark:text-cyan-100" onclick={() => stepFrame(1)} disabled={busy || !engineFile || !levelFile || !resourcesFile} aria-label="Step forward one frame">+1 frame</button>
+      <button class="min-h-11 rounded-lg border border-cyan-900 px-4 py-2 font-bold text-cyan-950 disabled:opacity-50 dark:border-cyan-200 dark:text-cyan-100" onclick={() => stepFrame(1)} disabled={busy || !engineFile || !levelFile || !effectiveResourcesFile()} aria-label="Step forward one frame">+1 frame</button>
       <p class="m-0 text-sm text-slate-600 dark:text-slate-300">Level music offset: {bgmOffset.toFixed(3)} s</p>
     </div>
 
-    <div class="export-controls my-5 flex flex-wrap items-end gap-3 rounded-xl border border-slate-300 p-4 dark:border-slate-700">
+    <div class="my-5 flex flex-wrap items-center gap-3 rounded-xl border border-slate-300 p-4 dark:border-slate-700">
+      <button class="min-h-11 rounded-lg bg-emerald-800 px-5 py-2 font-bold text-white disabled:opacity-50" onclick={exportVideo} disabled={busy || engineOptionsLoading || !engineFile || !levelFile || !effectiveResourcesFile()}>
+        {exporting ? 'Exporting…' : exportMode === 'offline' ? `Export offline ${exportContainer === 'webm' ? 'WebM' : 'MP4'}` : 'Record real-time WebM'}
+      </button>
+      <span class="text-sm text-slate-600 dark:text-slate-300">{width}×{height} · {fps} FPS · {exportStart}–{exportEnd} s</span>
+    </div>
+    <details class="rounded-xl border border-slate-300 p-4 dark:border-slate-700" bind:open={exportOptionsOpen}>
+      <summary class="cursor-pointer font-semibold">Export options</summary>
+    <div class="export-controls mt-4 flex flex-wrap items-end gap-3">
       <label class="grid gap-2 font-semibold">
         <span>Export mode</span>
         <select class="min-h-11 rounded-lg border border-slate-400 bg-white p-3 dark:bg-slate-900" bind:value={exportMode} disabled={busy}>
@@ -948,9 +1230,6 @@
         <input class="rounded-lg border border-slate-400 p-3 dark:bg-slate-900" type="number" min="0.1" max="600" step="0.1" bind:value={exportSeconds} disabled={busy} />
       </label>
       {/if}
-      <button class="min-h-11 rounded-lg bg-emerald-800 px-5 py-2 font-bold text-white disabled:opacity-50" onclick={exportVideo} disabled={busy || !engineFile || !levelFile || !resourcesFile}>
-        {exporting ? 'Exporting...' : exportMode === 'offline' ? `Export offline ${exportContainer === 'webm' ? 'WebM' : 'MP4'}` : 'Record real-time WebM'}
-      </button>
       {#if exporting}
         <button class="min-h-11 rounded-lg border border-red-700 px-5 py-2 font-bold text-red-800 dark:text-red-300" onclick={cancelWork}>
           Cancel export
@@ -958,7 +1237,7 @@
       {/if}
       {#if lastExport && lastExport.blob.size > 0 && !exporting}<button class="min-h-11 rounded-lg border px-4 py-2" onclick={() => lastExport && downloadBlob(lastExport.blob, `sono-renderer-offline.${lastExport.extension}`)}>Download last export</button>{/if}
       {#if width * height >= 8294400 && !streamToFile}<p class="text-sm text-amber-800 dark:text-amber-300">4K output can require substantial browser memory. Direct file saving avoids retaining the whole compressed download; reduce resolution or bitrate if resource limits are reached.</p>{/if}
-      <p class="m-0 text-sm text-slate-600 dark:text-slate-300">{exportMode === 'offline' ? 'A separate worker renders and encodes without the preview canvas or playback clock. Switching views does not cancel the job. Browsers can still freeze background work; closing or reloading the page stops it. Downloads are capped at 512 MiB; direct MP4 file streaming avoids retaining the whole output. FFmpeg compatibility uses more memory and may be slower.' : 'Records in real time. Capture may drop or repeat frames when rendering misses its deadline.'}</p>
+      <p class="m-0 text-sm text-slate-600 dark:text-slate-300">{exportMode === 'offline' ? 'Offline export keeps frame timing fixed. Reloading the page stops it.' : 'Real-time recording may drop or repeat frames under load.'}</p>
       {#if exportTelemetry}
         <div class="w-full text-sm" aria-live="polite" data-export-telemetry data-export-phase={exportTelemetry.phase}>
           <p class="font-semibold">Export phase: {exportTelemetry.phase} · workflow step {exportTelemetry.workflowStep}/{exportTelemetry.workflowSteps}</p>
@@ -988,6 +1267,7 @@
         </div>
       {/if}
     </div>
+    </details>
 
     {#if busy && !exporting && !playing}
       <button class="min-h-11 rounded-lg border border-red-700 px-5 py-2 text-red-800 dark:text-red-300" onclick={cancelWork}>Cancel rendering</button>
@@ -1016,9 +1296,6 @@
         <span>{summary.unsupported.map((feature) => feature === 'web_gpu' ? 'GPU rasterization (this frame used CPU)' : feature === 'runtime_ui_composition' ? 'Presentation HUD (select a local presentation ZIP)' : feature).join(' · ')}</span>
       </div>
     {/if}
-    <p class="mt-4 text-xs text-slate-500 dark:text-slate-400">
-      Playback evaluates frames in the Watch worker. Audio uses the LevelData offset and local Watch effect clips. Offline export encodes every frame with fixed timestamps; the real-time recording fallback may drop or repeat frames under load.
-    </p>
   </section>
 </main>
 
