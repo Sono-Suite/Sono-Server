@@ -1,7 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
-const { SOURCE_DIR, TEMP_EXTRACT_DIR, ENGINES_POOL_DIR, debug } = require('./config.js');
+const { SOURCE_DIR, TEMP_EXTRACT_DIR, ENGINES_POOL_DIR, LEVELS_POOL_DIR, debug } = require('./config.js');
 const { ensureLocalized, findFileInDir } = require('./utils');
 
 const categories = ['engines', 'levels', 'skins', 'backgrounds', 'effects', 'particles', 'playlists', 'posts', 'replays'];
@@ -73,7 +73,13 @@ const decompileAndWriteItem = function (rawObj, activeCategory, lookupSourceDir,
 
                     const suffix = Number.isInteger(coreItem.version) ? `v${coreItem.version}` : Math.random().toString(36).substring(2, 6);
                     sanitizedFolderName = `${sanitizedFolderName}-${suffix}`;
+                    const baseSlug = sanitizedFolderName;
                     targetFolder = path.join(SOURCE_DIR, activeCategory, sanitizedFolderName);
+                    let collision = 2;
+                    while (fs.existsSync(targetFolder)) {
+                        sanitizedFolderName = `${baseSlug}-${collision++}`;
+                        targetFolder = path.join(SOURCE_DIR, activeCategory, sanitizedFolderName);
+                    }
                 }
             }
         } catch (err) { if (debug) console.warn(`[WARN] ${err.message}`); }
@@ -89,45 +95,8 @@ const decompileAndWriteItem = function (rawObj, activeCategory, lookupSourceDir,
     }
     fs.mkdirSync(targetFolder, { recursive: true });
 
-    let correctVersion = 4;
-    if (['backgrounds', 'playlists', 'posts', 'replays'].includes(activeCategory)) {
-        correctVersion = 2;
-    } else if (['effects'].includes(activeCategory)) {
-        correctVersion = 5;
-    } else if (['particles'].includes(activeCategory)) {
-        correctVersion = 3;
-    } else if (['levels'].includes(activeCategory)) {
-        correctVersion = 1;
-    }
+    const correctVersion = ({ backgrounds: 2, playlists: 2, posts: 2, replays: 2, effects: 5, particles: 3, levels: 1 })[activeCategory] ?? 4;
 
-    const compiledSkinsPath = path.join(SOURCE_DIR, 'skins');
-    const compiledBgPath = path.join(SOURCE_DIR, 'backgrounds');
-    const compiledEffectsPath = path.join(SOURCE_DIR, 'effects');
-    const compiledParticlesPath = path.join(SOURCE_DIR, 'particles');
-
-    const getFallbackFolder = function (dirPath, explicitDefault) {
-        if (fs.existsSync(dirPath)) {
-            const folders = fs.readdirSync(dirPath, { withFileTypes: true }).filter(item => item.isDirectory()).map(item => item.name);
-
-            if (folders.length > 0) return folders[0];
-        }
-        return explicitDefault;
-    };
-
-    const fallbackSkin = getFallbackFolder(compiledSkinsPath, "ProSekaFaithful");
-    const fallbackBackground = getFallbackFolder(compiledBgPath, "Nexint-V4-BG-min");
-    const fallbackEffect = getFallbackFolder(compiledEffectsPath, "sekai_q");
-    const fallbackParticle = getFallbackFolder(compiledParticlesPath, "NexintWaterMark");
-
-    const skinValue = getReference(coreItem.skin, getReference(coreItem.skin_name, fallbackSkin));
-    const bgValue = getReference(coreItem.background, getReference(coreItem.background_name, fallbackBackground));
-    const effectValue = getReference(coreItem.effect, getReference(coreItem.effect_name, fallbackEffect));
-    const particleValue = getReference(coreItem.particle, getReference(coreItem.particle_name, fallbackParticle));
-
-    const sanitizedSkin = skinValue.trim().replace(/\s+/g, '-');
-    const sanitizedBackground = bgValue.trim().replace(/\s+/g, '-');
-    const sanitizedEffect = effectValue.trim().replace(/\s+/g, '-');
-    const sanitizedParticle = particleValue.trim().replace(/\s+/g, '-');
     const sanitizedEngineReference = getReference(coreItem.engine, "Next-RUSH").trim().replace(/\s+/g, '-').toLowerCase();
 
     let localizedTags = [];
@@ -152,6 +121,34 @@ const decompileAndWriteItem = function (rawObj, activeCategory, lookupSourceDir,
     };
 
     if (activeCategory === 'engines') {
+        const compiledSkinsPath = path.join(SOURCE_DIR, 'skins');
+        const compiledBgPath = path.join(SOURCE_DIR, 'backgrounds');
+        const compiledEffectsPath = path.join(SOURCE_DIR, 'effects');
+        const compiledParticlesPath = path.join(SOURCE_DIR, 'particles');
+
+        const getFallbackFolder = function (dirPath, explicitDefault) {
+            if (fs.existsSync(dirPath)) {
+                const folders = fs.readdirSync(dirPath, { withFileTypes: true }).filter(item => item.isDirectory()).map(item => item.name);
+
+                if (folders.length > 0) return folders[0];
+            }
+            return explicitDefault;
+        };
+
+        const fallbackSkin = getFallbackFolder(compiledSkinsPath, "ProSekaFaithful");
+        const fallbackBackground = getFallbackFolder(compiledBgPath, "Nexint-V4-BG-min");
+        const fallbackEffect = getFallbackFolder(compiledEffectsPath, "sekai_q");
+        const fallbackParticle = getFallbackFolder(compiledParticlesPath, "NexintWaterMark");
+
+        const skinValue = getReference(coreItem.skin, getReference(coreItem.skin_name, fallbackSkin));
+        const bgValue = getReference(coreItem.background, getReference(coreItem.background_name, fallbackBackground));
+        const effectValue = getReference(coreItem.effect, getReference(coreItem.effect_name, fallbackEffect));
+        const particleValue = getReference(coreItem.particle, getReference(coreItem.particle_name, fallbackParticle));
+
+        const sanitizedSkin = skinValue.trim().replace(/\s+/g, '-');
+        const sanitizedBackground = bgValue.trim().replace(/\s+/g, '-');
+        const sanitizedEffect = effectValue.trim().replace(/\s+/g, '-');
+        const sanitizedParticle = particleValue.trim().replace(/\s+/g, '-');
         cleanedItem.skin = sanitizedSkin;
         cleanedItem.background = sanitizedBackground;
         cleanedItem.effect = sanitizedEffect;
@@ -244,7 +241,7 @@ const decompileAndWriteItem = function (rawObj, activeCategory, lookupSourceDir,
             break;
 
         case 'levels':
-            if (lookupSourceDir.toLowerCase().includes('levels_pool')) {
+            if (isWithin(LEVELS_POOL_DIR, lookupSourceDir)) {
                 if (debug) console.log(`[INFO] Mapping level: ${coreItem.name}`);
 
                 decompileAsset({ hash: 'jacket.png' }, 'cover.png', targetFolder, lookupSourceDir);
@@ -323,13 +320,29 @@ const processExtractedFiles = function (currentDir, currentCategory, lookupSourc
             }
 
             try {
+                // Inspect the first non-whitespace byte before reading the full file.
+                const fd = fs.openSync(filePath, 'r');
+                let firstByte;
+                try {
+                    const buffer = Buffer.alloc(4096);
+                    let count;
+                    while ((count = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) {
+                        const prefix = buffer.subarray(0, count).toString('utf8').trimStart();
+                        if (prefix.length) {
+                            firstByte = prefix[0];
+                            break;
+                        }
+                    }
+                } finally {
+                    fs.closeSync(fd);
+                }
+                if (firstByte !== '{' && firstByte !== '[') return;
                 const rawContent = fs.readFileSync(filePath, 'utf8').trim();
                 if (rawContent.startsWith('{') || rawContent.startsWith('[')) {
                     const parsedData = JSON.parse(rawContent);
-                    const itemKeys = ['engines', 'levels', 'skins', 'backgrounds', 'effects', 'particles', 'playlists', 'posts', 'replays'];
                     let arrayFound = false;
 
-                    for (const key of itemKeys) {
+                    for (const key of categories) {
                         if (parsedData[key] && Array.isArray(parsedData[key])) {
                             parsedData[key].forEach(item => {
                                 if (decompileAndWriteItem(item, key, lookupSourceDir, prioritizedEngines)) processedAny = true;
@@ -339,11 +352,7 @@ const processExtractedFiles = function (currentDir, currentCategory, lookupSourc
                     }
 
                     if (!arrayFound) {
-                        if (parsedData.skins && Array.isArray(parsedData.skins)) {
-                            parsedData.skins.forEach(item => {
-                                if (decompileAndWriteItem(item, 'skins', lookupSourceDir, prioritizedEngines)) processedAny = true;
-                            });
-                        } else if (parsedData.items && Array.isArray(parsedData.items)) {
+                        if (parsedData.items && Array.isArray(parsedData.items)) {
                             parsedData.items.forEach(item => {
                                 if (decompileAndWriteItem(item, activeCategory, lookupSourceDir, prioritizedEngines)) {
                                     processedAny = true;
@@ -356,7 +365,7 @@ const processExtractedFiles = function (currentDir, currentCategory, lookupSourc
                                 routedCategory = 'engines';
                             }
 
-                            else if (lookupSourceDir.toLowerCase().includes('levels_pool')) {
+                            else if (isWithin(LEVELS_POOL_DIR, lookupSourceDir)) {
                                 routedCategory = 'levels';
                             }
 
