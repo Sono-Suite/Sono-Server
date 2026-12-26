@@ -52,6 +52,10 @@ impl RendererSession {
         self.renderer.set_diagnostics_enabled(enabled);
     }
 
+    pub fn set_watermark_enabled(&mut self, enabled: bool) {
+        self.renderer.set_watermark_enabled(enabled);
+    }
+
     pub fn load_resources_with_skin_name(
         &mut self,
         bytes: &[u8],
@@ -213,6 +217,24 @@ impl RendererSession {
         let packet = self
             .renderer
             .evaluate_frame(frame_index, fps, width, height)
+            .map_err(js_error_chain)?;
+        self.width = width;
+        self.height = height;
+        self.last_packet = Some(packet);
+        Ok(())
+    }
+
+    pub fn evaluate_frame_at_time(
+        &mut self,
+        frame_index: u32,
+        time_seconds: f64,
+        width: u32,
+        height: u32,
+    ) -> Result<(), JsValue> {
+        self.last_packet = None;
+        let packet = self
+            .renderer
+            .evaluate_frame_at_time(frame_index, time_seconds, width, height)
             .map_err(js_error_chain)?;
         self.width = width;
         self.height = height;

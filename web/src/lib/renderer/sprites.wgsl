@@ -1,4 +1,4 @@
-// Copied from Sono-Renderer src/gpu_render.rs (SYP v1.1.0). See crates/renderer-core/UPSTREAM.md.
+// Copied from Sono-Renderer src/gpu_render.rs (The Unlicense). See crates/renderer-core/UPSTREAM.md.
 
 struct Params {
   c0: vec4<f32>,

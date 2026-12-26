@@ -7,11 +7,21 @@ terms.
 
 | Component | Applicable terms | Distribution scope |
 | --- | --- | --- |
-| Original Sono-Renderer software | SYP v1.1.0 ("Screw You Paperwork"); see [LICENSE](LICENSE) | The SYP license excludes separately licensed assets and third-party code. |
+| Original Sono-Renderer project-owned material | The Unlicense; see [LICENSE](LICENSE) | Applies only to material Sono-Renderer can license. It does not relicense third-party code, assets, or contributor material. |
+| Native and browser scoring replacement (accepted at `b109e86`) | The Unlicense; see [LICENSE](LICENSE), under the maintainer's release-distribution disposition for the current replacement | This disposition covers the current replacement only. It does not relicense historical Sono-Overlay source or change the separate AGPL-3.0 test-fixture terms. |
 | Vendored Sono-Overlay source fixture | AGPL-3.0; see [`third_party/sono-overlay/LICENSE`](third_party/sono-overlay/LICENSE) | Test fixture in source only; excluded from application release packages. |
 | Next SEKAI / ProSeka Faithful presentation assets | Separate applicable asset terms and the maintainer-reported written permission described in [`PROSEKA_FAITHFUL_ASSET_TERMS.md`](PROSEKA_FAITHFUL_ASSET_TERMS.md) | Included with Sono-Renderer web and desktop distributions. This does not open-source the assets or grant downstream rights. |
-| Official Next SEKAI default resource items (`coconut-next-sekai-1` effect, particle, background) | Third-party assets with no explicit OSS license in upstream metadata; **not** under SYP v1.1.0 | Bundled in `next-sekai-defaults.scp` for out-of-the-box SFX, particles, and background; see attribution table below. |
+| Official Next SEKAI default resource items (`coconut-next-sekai-1` effect, particle, background) | Third-party assets with no explicit OSS license in upstream metadata; not covered by the project-owned-material license | Bundled in `next-sekai-defaults.scp` for out-of-the-box SFX, particles, and background; see attribution table below. |
 | Other third-party software dependencies | Their own licenses and notices | See generated `THIRD_PARTY_NOTICES.md` in release packages. |
+
+The Unlicense applies only to material that the project can license. It does
+not grant rights to third-party code, assets, or contributor material, and
+does not change the terms of already published releases. The maintainer
+accepts distribution of the current native and browser scoring replacement
+under the project license; this disposition does not assert rights in
+historical upstream source. The vendored AGPL-3.0 source fixture remains
+test-only; its license applies to that fixture and does not itself license
+maintained renderer modules or bundled media.
 
 ## ProSeka Faithful presentation assets
 
@@ -39,7 +49,7 @@ The archive-level attribution and provenance are preserved in its embedded
 [`PROSEKA_FAITHFUL_ASSET_TERMS.md`](web/static/presentation/PROSEKA_FAITHFUL_ASSET_TERMS.md)
 and machine-readable manifest. A particular asset whose redistribution rights
 are not covered by the maintainer-reported written permission remains
-unresolved; do not treat this notice or the SYP license as clearance for it.
+unresolved; do not treat this notice or The Unlicense as clearance for it.
 
 The AGPL-3.0 Sono-Overlay program/source fixture and the ProSeka Faithful
 presentation assets are separate components with separate terms. The
@@ -54,7 +64,7 @@ The bundled `next-sekai-defaults.scp` archive (`assets/nse/` and
 `web/static/nse/`) contains three official default resource items retrieved from
 `https://coconut.sonolus.com/next-sekai` (pinned in
 `web/scripts/nse-defaults-lock.json`). These items are third-party assets, are
-**not** licensed under Sono-Renderer's SYP v1.1.0 license, and carry no
+**not** covered by the license for project-owned material, and carry no
 explicit open-source license in their upstream Sonolus API metadata.
 
 | Item | Version | Upstream Author | Collaborator | Source |

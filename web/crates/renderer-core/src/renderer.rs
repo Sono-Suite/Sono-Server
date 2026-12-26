@@ -15,6 +15,13 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAX_FRAME_INDEX: u32 = 1_000_000;
 const MAX_DIMENSION: u32 = 4096;
 const MAX_PIXELS: u64 = 16_777_216;
+const WATERMARK_BADGE_PNG: &[u8] = include_bytes!("../../../../assets/watermark-attribution.png");
+const WATERMARK_TEXTURE_ID: u32 = 1_000_001;
+const WATERMARK_FONT_SIZE: f64 = 27.0;
+const WATERMARK_OPACITY: f64 = 0.72;
+const WATERMARK_MARGIN: f64 = 10.0;
+const WATERMARK_COLOR: [u8; 4] = [255, 255, 255, 255];
+const WATERMARK_ROTATION_DEGREES: f64 = 0.0;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -81,6 +88,7 @@ pub struct BrowserRenderer {
     runtime_fps: Option<u32>,
     runtime_aspect_ratio: Option<f64>,
     runtime_last_frame: Option<u32>,
+    runtime_last_time: Option<f64>,
     option_overrides: Vec<(usize, f64)>,
     last_summary: Option<FrameSummary>,
     last_audio_events: Vec<FrameAudioEvents>,
@@ -90,6 +98,7 @@ pub struct BrowserRenderer {
     mv_background_revision: u64,
     mv_follow_runtime_background: bool,
     diagnostics_enabled: bool,
+    watermark_enabled: bool,
     skin_rgba_sha1: Option<String>,
     background_rgba_sha1: Option<String>,
     particle_rgba_sha1: Option<String>,
@@ -160,6 +169,7 @@ impl BrowserRenderer {
             assets,
             width as f64 / height as f64,
             &self.option_overrides,
+            self.diagnostics_enabled,
         )?;
         crate::browser_export_end::evidence(&mut runtime, &engine.watch)
     }
@@ -173,6 +183,7 @@ impl BrowserRenderer {
             runtime_fps: None,
             runtime_aspect_ratio: None,
             runtime_last_frame: None,
+            runtime_last_time: None,
             option_overrides: Vec::new(),
             last_summary: None,
             last_audio_events: Vec::new(),
@@ -182,6 +193,7 @@ impl BrowserRenderer {
             mv_background_revision: 0,
             mv_follow_runtime_background: false,
             diagnostics_enabled: false,
+            watermark_enabled: true,
             skin_rgba_sha1: None,
             background_rgba_sha1: None,
             particle_rgba_sha1: None,
@@ -314,9 +326,19 @@ impl BrowserRenderer {
             skin_name_override,
             self.bundled_nse_skin.as_ref(),
         )?;
-        self.skin_rgba_sha1 = Some(sha1_hex(&assets.skin.rgba));
-        self.background_rgba_sha1 = assets.background.as_ref().map(|background| sha1_hex(&background.rgba));
-        self.particle_rgba_sha1 = assets.particles.as_ref().map(|particles| sha1_hex(&particles.rgba));
+        self.skin_rgba_sha1 = self.diagnostics_enabled.then(|| sha1_hex(&assets.skin.rgba));
+        self.background_rgba_sha1 = self.diagnostics_enabled.then(|| {
+            assets
+                .background
+                .as_ref()
+                .map(|background| sha1_hex(&background.rgba))
+        }).flatten();
+        self.particle_rgba_sha1 = self.diagnostics_enabled.then(|| {
+            assets
+                .particles
+                .as_ref()
+                .map(|particles| sha1_hex(&particles.rgba))
+        }).flatten();
         self.assets = Some(assets);
         self.reset_runtime();
         self.last_summary = None;
@@ -329,6 +351,13 @@ impl BrowserRenderer {
 
     pub fn set_diagnostics_enabled(&mut self, enabled: bool) {
         self.diagnostics_enabled = enabled;
+        if let Some(runtime) = &mut self.runtime {
+            runtime.set_vm_accounting(enabled);
+        }
+    }
+
+    pub fn set_watermark_enabled(&mut self, enabled: bool) {
+        self.watermark_enabled = enabled;
     }
 
     pub fn load_presentation(&mut self, bytes: &[u8]) -> Result<()> {
@@ -458,12 +487,39 @@ impl BrowserRenderer {
         width: u32,
         height: u32,
     ) -> Result<FramePacket> {
+        ensure!((1..=240).contains(&fps), "FPS must be between 1 and 240");
+        let time_seconds = f64::from(frame_index) / f64::from(fps);
+        self.evaluate_frame_inner(frame_index, time_seconds, Some(fps), width, height, true)
+    }
+
+    pub fn evaluate_frame_at_time(
+        &mut self,
+        frame_index: u32,
+        time_seconds: f64,
+        width: u32,
+        height: u32,
+    ) -> Result<FramePacket> {
+        ensure!(
+            time_seconds.is_finite() && time_seconds >= 0.0,
+            "time_seconds must be finite and non-negative"
+        );
+        self.evaluate_frame_inner(frame_index, time_seconds, None, width, height, false)
+    }
+
+    fn evaluate_frame_inner(
+        &mut self,
+        frame_index: u32,
+        time_seconds: f64,
+        fps_override: Option<u32>,
+        width: u32,
+        height: u32,
+        exact_frame_stepping: bool,
+    ) -> Result<FramePacket> {
         self.last_audio_events.clear();
         ensure!(
             frame_index <= MAX_FRAME_INDEX,
             "frame index exceeds {MAX_FRAME_INDEX}"
         );
-        ensure!((1..=240).contains(&fps), "FPS must be between 1 and 240");
         ensure!(
             width > 0 && height > 0 && width <= MAX_DIMENSION && height <= MAX_DIMENSION,
             "frame dimensions must be between 1 and {MAX_DIMENSION}"
@@ -485,23 +541,35 @@ impl BrowserRenderer {
             .assets
             .as_ref()
             .context("load the engine resources first")?;
+        let effective_fps = fps_override.or(self.runtime_fps).unwrap_or(60);
         let aspect_ratio = f64::from(width) / f64::from(height);
+        let time_non_monotonic = self
+            .runtime_last_time
+            .is_some_and(|last| time_seconds < last);
         let must_reset = self.runtime.is_none()
-            || self.runtime_fps != Some(fps)
+            || (fps_override.is_some() && self.runtime_fps != fps_override)
             || self.runtime_aspect_ratio != Some(aspect_ratio)
-            || self
-                .runtime_last_frame
-                .is_some_and(|last| frame_index <= last);
+            || time_non_monotonic
+            || (exact_frame_stepping
+                && self
+                    .runtime_last_frame
+                    .is_some_and(|last| frame_index <= last));
         if must_reset {
-            let runtime =
-                create_runtime(engine, level, assets, aspect_ratio, &self.option_overrides)?;
+            let runtime = create_runtime(
+                engine,
+                level,
+                assets,
+                aspect_ratio,
+                &self.option_overrides,
+                self.diagnostics_enabled,
+            )?;
             self.runtime = Some(runtime);
-            self.runtime_fps = Some(fps);
+            self.runtime_fps = Some(effective_fps);
             self.runtime_aspect_ratio = Some(aspect_ratio);
             self.runtime_last_frame = None;
+            self.runtime_last_time = None;
         }
 
-        let first_frame = self.runtime_last_frame.map_or(0, |last| last + 1);
         let evaluation = (|| {
             let mut report = None;
             let mut audio_events = Vec::new();
@@ -509,19 +577,91 @@ impl BrowserRenderer {
                 .runtime
                 .as_mut()
                 .context("Watch runtime is unavailable")?;
-            for index in first_frame..=frame_index {
-                let frame_report = runtime.frame(f64::from(index) / f64::from(fps))?;
-                if !must_reset || index == frame_index {
+            if exact_frame_stepping {
+                let first_frame = self.runtime_last_frame.map_or(0, |last| last + 1);
+                for index in first_frame..=frame_index {
+                    let step_time = f64::from(index) / f64::from(effective_fps);
+                    let frame_report = runtime.frame(step_time)?;
+                    if !must_reset || index == frame_index {
+                        audio_events.push(FrameAudioEvents {
+                            frame_index: index,
+                            time_seconds: step_time,
+                            events: frame_report.audio_events.clone(),
+                            scheduled: frame_report.scheduled_effects.clone(),
+                            loop_starts: frame_report.scheduled_looped_effects.clone(),
+                            loop_stops: frame_report.scheduled_looped_effect_stops.clone(),
+                        });
+                    }
+                    report = Some(frame_report);
+                }
+            } else {
+                const MAX_SIM_DT: f64 = 1.0 / 60.0;
+                if let Some(prev_time) = self.runtime_last_time {
+                    let delta = time_seconds - prev_time;
+                    if delta > MAX_SIM_DT {
+                        let steps = (delta / MAX_SIM_DT).ceil() as usize;
+                        for step in 1..=steps {
+                            let step_time = if step == steps {
+                                time_seconds
+                            } else {
+                                prev_time + delta * (step as f64 / steps as f64)
+                            };
+                            let frame_report = runtime.frame(step_time)?;
+                            audio_events.push(FrameAudioEvents {
+                                frame_index,
+                                time_seconds: step_time,
+                                events: frame_report.audio_events.clone(),
+                                scheduled: frame_report.scheduled_effects.clone(),
+                                loop_starts: frame_report.scheduled_looped_effects.clone(),
+                                loop_stops: frame_report.scheduled_looped_effect_stops.clone(),
+                            });
+                            report = Some(frame_report);
+                        }
+                    } else {
+                        let frame_report = runtime.frame(time_seconds)?;
+                        audio_events.push(FrameAudioEvents {
+                            frame_index,
+                            time_seconds,
+                            events: frame_report.audio_events.clone(),
+                            scheduled: frame_report.scheduled_effects.clone(),
+                            loop_starts: frame_report.scheduled_looped_effects.clone(),
+                            loop_stops: frame_report.scheduled_looped_effect_stops.clone(),
+                        });
+                        report = Some(frame_report);
+                    }
+                } else if time_seconds > MAX_SIM_DT {
+                    let steps = (time_seconds / MAX_SIM_DT).ceil() as usize;
+                    for step in 0..=steps {
+                        let step_time = if step == steps {
+                            time_seconds
+                        } else {
+                            time_seconds * (step as f64 / steps as f64)
+                        };
+                        let frame_report = runtime.frame(step_time)?;
+                        if step == steps {
+                            audio_events.push(FrameAudioEvents {
+                                frame_index,
+                                time_seconds: step_time,
+                                events: frame_report.audio_events.clone(),
+                                scheduled: frame_report.scheduled_effects.clone(),
+                                loop_starts: frame_report.scheduled_looped_effects.clone(),
+                                loop_stops: frame_report.scheduled_looped_effect_stops.clone(),
+                            });
+                        }
+                        report = Some(frame_report);
+                    }
+                } else {
+                    let frame_report = runtime.frame(time_seconds)?;
                     audio_events.push(FrameAudioEvents {
-                        frame_index: index,
-                        time_seconds: f64::from(index) / f64::from(fps),
+                        frame_index,
+                        time_seconds,
                         events: frame_report.audio_events.clone(),
                         scheduled: frame_report.scheduled_effects.clone(),
                         loop_starts: frame_report.scheduled_looped_effects.clone(),
                         loop_stops: frame_report.scheduled_looped_effect_stops.clone(),
                     });
+                    report = Some(frame_report);
                 }
-                report = Some(frame_report);
             }
             Ok::<_, anyhow::Error>((report, audio_events))
         })();
@@ -533,11 +673,12 @@ impl BrowserRenderer {
             }
         };
         self.runtime_last_frame = Some(frame_index);
-        let report = report.context("Watch runtime returned no frame")?;
-        let time_seconds = f64::from(frame_index) / f64::from(fps);
+        self.runtime_last_time = Some(time_seconds);
+        let mut report = report.context("Watch runtime returned no frame")?;
         let background_quad = report.runtime_background_quad;
         let runtime_skin_transform = report.runtime_skin_transform;
         let runtime_particle_transform = report.runtime_particle_transform;
+        let display_list = std::mem::take(&mut report.display_list);
         let particle_bindings = assets
             .particles
             .as_ref()
@@ -586,7 +727,7 @@ impl BrowserRenderer {
         let mut packet = FramePacket {
             frame_index,
             time_seconds,
-            display_list: report.display_list.clone(),
+            display_list,
             particle_draws,
             layers,
             runtime_skin_transform,
@@ -598,7 +739,7 @@ impl BrowserRenderer {
         if let Some(presentation) = &self.presentation {
             packet.ui_state = Some(presentation.state(
                 &packet,
-                fps,
+                effective_fps,
                 self.runtime.as_ref().unwrap().global_memory.clone(),
             )?);
         }
@@ -722,6 +863,9 @@ impl BrowserRenderer {
                 state,
             )?;
         }
+        if self.watermark_enabled {
+            render_browser_watermark(rgb, width, height);
+        }
         Ok(())
     }
 
@@ -748,7 +892,7 @@ impl BrowserRenderer {
             background,
         )?;
         if let (Some(presentation), Some(state)) = (&self.presentation, &packet.ui_state) {
-            if let Some(plan) = crate::render_ui::build_gameplay_ui_gpu_plan(
+            if let Some(mut plan) = crate::render_ui::build_gameplay_ui_gpu_plan(
                 width,
                 height,
                 &presentation.config,
@@ -776,8 +920,26 @@ impl BrowserRenderer {
                     }
                 }
                 if all_mapped {
+                    if self.watermark_enabled {
+                        append_browser_watermark(&mut plan, width, height);
+                        let badge = watermark_badge();
+                        for tex in plan.textures.iter().skip(texture_ids.len()) {
+                            if std::sync::Arc::ptr_eq(&badge.rgba, &tex.rgba) {
+                                texture_ids.push(WATERMARK_TEXTURE_ID);
+                            }
+                        }
+                    }
                     frame.ui = Some(crate::browser_gpu::PreparedGpuUi { texture_ids, plan });
                 }
+            }
+        } else if self.watermark_enabled {
+            let mut plan = crate::render_ui::UiGpuPlan::new(width, height);
+            append_browser_watermark(&mut plan, width, height);
+            if !plan.is_empty() {
+                frame.ui = Some(crate::browser_gpu::PreparedGpuUi {
+                    texture_ids: vec![WATERMARK_TEXTURE_ID],
+                    plan,
+                });
             }
         }
         Ok(frame)
@@ -823,10 +985,22 @@ impl BrowserRenderer {
                 }
             }
         }
+        if self.watermark_enabled {
+            let badge = watermark_badge();
+            info.push(crate::TextureInfo {
+                id: WATERMARK_TEXTURE_ID,
+                width: badge.width,
+                height: badge.height,
+                revision: 0,
+            });
+        }
         Ok(info)
     }
 
     pub fn texture_bytes(&self, id: u32) -> Result<&[u8]> {
+        if id == WATERMARK_TEXTURE_ID {
+            return Ok(watermark_badge().rgba.as_slice());
+        }
         let assets = self.assets.as_ref().context("load resources first")?;
         match id {
             0 => Ok(&assets.skin.rgba),
@@ -864,6 +1038,7 @@ impl BrowserRenderer {
         self.runtime_fps = None;
         self.runtime_aspect_ratio = None;
         self.runtime_last_frame = None;
+        self.runtime_last_time = None;
         self.last_audio_events.clear();
     }
 
@@ -911,9 +1086,11 @@ fn create_runtime(
     assets: &BrowserAssets,
     aspect_ratio: f64,
     option_overrides: &[(usize, f64)],
+    diagnostics_enabled: bool,
 ) -> Result<WatchRuntime> {
     let mut runtime = WatchRuntime::new(&engine.watch, level)?;
     runtime.set_parallel_updates(false, None)?;
+    runtime.set_vm_accounting(diagnostics_enabled);
     runtime.set_screen_aspect_ratio(aspect_ratio)?;
     runtime.bind_engine_rom(&engine.rom)?;
     if engine.configuration.get("options").is_some() {
@@ -1068,9 +1245,119 @@ fn unsupported_features() -> Vec<UnsupportedFeature> {
     ]
 }
 
+fn watermark_badge() -> &'static crate::render_ui::UiBitmap {
+    static BADGE: std::sync::OnceLock<crate::render_ui::UiBitmap> = std::sync::OnceLock::new();
+    BADGE.get_or_init(|| {
+        let decoded = image::load_from_memory_with_format(
+            WATERMARK_BADGE_PNG,
+            image::ImageFormat::Png,
+        )
+        .expect("embedded watermark attribution PNG must decode")
+        .into_rgba8();
+        let (width, height) = decoded.dimensions();
+        crate::render_ui::UiBitmap {
+            width,
+            height,
+            rgba: std::sync::Arc::new(decoded.into_raw()),
+        }
+    })
+}
+
+fn browser_watermark_layout(
+    width: u32,
+    height: u32,
+    badge: &crate::render_ui::UiBitmap,
+) -> ([f64; 2], [f64; 2]) {
+    let [w, h] = [f64::from(width), f64::from(height)];
+    let margin = WATERMARK_MARGIN.min(w * 0.25).min(h * 0.25);
+    let aspect = f64::from(badge.width) / f64::from(badge.height).max(1.0);
+    let target_h = WATERMARK_FONT_SIZE;
+    let target_w = target_h * aspect;
+    let scale = 1.0_f64
+        .min((w - margin * 2.0).max(0.1) / target_w.max(0.1))
+        .min((h - margin * 2.0).max(0.1) / target_h.max(0.1));
+    let size = [target_w * scale, target_h * scale];
+    let center = [margin + size[0] * 0.5, h - margin - size[1] * 0.5];
+    (center, size)
+}
+
+fn render_browser_watermark(rgb: &mut [u8], width: u32, height: u32) {
+    let badge = watermark_badge();
+    let (center, size) = browser_watermark_layout(width, height, badge);
+    crate::render_ui::render_watermark_image(
+        rgb,
+        width,
+        height,
+        badge,
+        [0, 0, badge.width, badge.height],
+        WATERMARK_COLOR,
+        center,
+        size,
+        WATERMARK_ROTATION_DEGREES,
+        WATERMARK_OPACITY,
+    );
+}
+
+fn append_browser_watermark(plan: &mut crate::render_ui::UiGpuPlan, width: u32, height: u32) {
+    let badge = watermark_badge();
+    let (center, size) = browser_watermark_layout(width, height, badge);
+    plan.append_watermark_image(
+        badge,
+        [0, 0, badge.width, badge.height],
+        WATERMARK_COLOR,
+        center,
+        size,
+        WATERMARK_ROTATION_DEGREES,
+        WATERMARK_OPACITY,
+    );
+}
+
 #[cfg(test)]
 mod mv_browser_tests {
     use super::BrowserRenderer;
+
+    #[test]
+    fn watermark_renders_by_default_and_can_be_disabled() {
+        let badge = super::watermark_badge();
+        assert_eq!((badge.width, badge.height), (1434, 98));
+
+        let width = 640u32;
+        let height = 180u32;
+        let packet = super::FramePacket {
+            frame_index: 0,
+            time_seconds: 0.0,
+            display_list: crate::runtime::DisplayList::default(),
+            particle_draws: Vec::new(),
+            layers: Vec::new(),
+            runtime_skin_transform: [0.0; 16],
+            runtime_particle_transform: [0.0; 16],
+            runtime_background_quad: [0.0; 8],
+            report: crate::watch_runtime::FrameReport::default(),
+            ui_state: None,
+        };
+
+        let mut renderer = BrowserRenderer::new();
+        assert!(renderer.watermark_enabled);
+
+        let mut with_watermark = vec![0u8; (width * height * 3) as usize];
+        renderer
+            .composite_presentation(&packet, width, height, &mut with_watermark)
+            .unwrap();
+        assert!(
+            with_watermark.iter().any(|&v| v > 0),
+            "expected attribution watermark badge pixels to be drawn by default"
+        );
+
+        renderer.set_watermark_enabled(false);
+        let mut without_watermark = vec![0u8; (width * height * 3) as usize];
+        renderer
+            .composite_presentation(&packet, width, height, &mut without_watermark)
+            .unwrap();
+        assert!(
+            without_watermark.iter().all(|&v| v == 0),
+            "expected watermark badge to be suppressed when disabled"
+        );
+    }
 
     #[test]
     fn mv_brightness_only_scales_rgb_and_forces_an_opaque_background() {

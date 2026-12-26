@@ -10,6 +10,7 @@ export const renderersession_effect_clip_bindings_json: (a: number) => [number, 
 export const renderersession_effect_clip_bytes: (a: number, b: number, c: number) => [number, number, number, number];
 export const renderersession_engine_configuration_json: (a: number) => [number, number, number, number];
 export const renderersession_evaluate_frame: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+export const renderersession_evaluate_frame_at_time: (a: number, b: number, c: number, d: number, e: number) => [number, number];
 export const renderersession_frame_audio_events_json: (a: number) => [number, number, number, number];
 export const renderersession_frame_scheduled_life_changes_json: (a: number) => [number, number, number, number];
 export const renderersession_frame_summary_json: (a: number) => [number, number, number, number];
@@ -33,6 +34,7 @@ export const renderersession_set_engine_option_overrides_json: (a: number, b: nu
 export const renderersession_set_mv_follow_runtime_background: (a: number, b: number) => [number, number];
 export const renderersession_set_mv_frame_rgba: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
 export const renderersession_set_presentation_options: (a: number, b: number, c: number, d: number) => [number, number];
+export const renderersession_set_watermark_enabled: (a: number, b: number) => void;
 export const renderersession_texture_bytes: (a: number, b: number) => [number, number, number, number];
 export const renderersession_texture_info_json: (a: number) => [number, number, number, number];
 export const __wbindgen_externrefs: WebAssembly.Table;

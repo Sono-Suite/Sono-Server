@@ -1,12 +1,22 @@
+export const MIN_PLAYBACK_SPEED = 1 / 128;
+export const MAX_PLAYBACK_SPEED = 128;
+export const DEFAULT_PLAYBACK_SPEED = 1;
+export const PLAYBACK_SPEED_PRESETS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2] as const;
+export type AudioSpeedMode = 'preserve-pitch' | 'pitch-shift' | 'mute';
+
 export type ExportSettings = {
   container: 'mp4' | 'webm'; videoCodec: 'avc' | 'vp9' | 'vp8';
   pipeline: 'direct' | 'ffmpeg-remux' | 'ffmpeg-software' | 'ffmpeg-audio';
   width: number; height: number; fps: number; bitrate: number; audioBitrate: number;
   hardwareAcceleration: 'no-preference' | 'prefer-hardware' | 'prefer-software';
-  audio: boolean; hud: boolean; animateScore: boolean; presentationDuration: number;
+  audio: boolean; hud: boolean; watermark?: boolean; animateScore: boolean; presentationDuration: number;
   start: number; end: number; entireChart: boolean; leadIn: number; tail: number;
+  playbackSpeed?: number;
+  audioSpeedMode?: AudioSpeedMode;
   mvEnabled: boolean; mvBrightness: number; mvFollowRuntimeBackground: boolean;
   ffmpegInputLimitMiB?: number;
+  renderPrefetch?: boolean;
+  compiledFastPath?: boolean;
   bgmVolume: number; sfxVolume: number; crf: number;
   backend: 'auto' | 'cpu' | 'webgpu'; options: Array<[number, number]>;
 };

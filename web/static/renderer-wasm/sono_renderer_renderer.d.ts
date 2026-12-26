@@ -12,6 +12,7 @@ export class RendererSession {
     effect_clip_bytes(name: string): Uint8Array;
     engine_configuration_json(): string;
     evaluate_frame(frame_index: number, fps: number, width: number, height: number): void;
+    evaluate_frame_at_time(frame_index: number, time_seconds: number, width: number, height: number): void;
     frame_audio_events_json(): string;
     frame_scheduled_life_changes_json(): string;
     frame_summary_json(): string;
@@ -35,6 +36,7 @@ export class RendererSession {
     set_mv_follow_runtime_background(enabled: boolean): void;
     set_mv_frame_rgba(width: number, height: number, rgba: Uint8Array, brightness_percent: number): void;
     set_presentation_options(enabled: boolean, animate_score: boolean, duration: number): void;
+    set_watermark_enabled(enabled: boolean): void;
     texture_bytes(id: number): Uint8Array;
     texture_info_json(): string;
 }
@@ -52,6 +54,7 @@ export interface InitOutput {
     readonly renderersession_effect_clip_bytes: (a: number, b: number, c: number) => [number, number, number, number];
     readonly renderersession_engine_configuration_json: (a: number) => [number, number, number, number];
     readonly renderersession_evaluate_frame: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+    readonly renderersession_evaluate_frame_at_time: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly renderersession_frame_audio_events_json: (a: number) => [number, number, number, number];
     readonly renderersession_frame_scheduled_life_changes_json: (a: number) => [number, number, number, number];
     readonly renderersession_frame_summary_json: (a: number) => [number, number, number, number];
@@ -75,6 +78,7 @@ export interface InitOutput {
     readonly renderersession_set_mv_follow_runtime_background: (a: number, b: number) => [number, number];
     readonly renderersession_set_mv_frame_rgba: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly renderersession_set_presentation_options: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly renderersession_set_watermark_enabled: (a: number, b: number) => void;
     readonly renderersession_texture_bytes: (a: number, b: number) => [number, number, number, number];
     readonly renderersession_texture_info_json: (a: number) => [number, number, number, number];
     readonly __wbindgen_externrefs: WebAssembly.Table;
