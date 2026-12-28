@@ -13,9 +13,9 @@ mod watch_block_write_tests {
         .unwrap();
         let mut vm = WatchVm::new(&nodes);
 
-        // Verified against Sonolus v1.1.5 ARM64 Instructions.Set.Execute (0x2d8a5b8)
-        // and LevelWatchContext.GetBlockWritableRange (0x253ab70): a denied write
-        // skips BlockWrite without throwing and returns the assigned value.
+        // Verified against Sonolus v1.1.5 Watch semantics for denied writes
+        // (write-access table): a denied write
+        // skips the write without throwing and returns the assigned value.
         vm.memory.set(1001, 0, 7.0);
         vm.context.lifecycle_stage = Some(LifecycleStage::UpdateSequential as u8);
         assert_eq!(vm.execute(3).unwrap(), 88.0);
@@ -323,7 +323,7 @@ mod watch_set_tests {
         assert_eq!(vm.execute(7).unwrap(), -1.0);
         assert_eq!(vm.execute(10).unwrap(), 2.0);
         assert_eq!(vm.execute(11).unwrap(), -1.0);
-        // Verified against Sonolus v1.1.5 ARM64 Instructions.Mod.Execute (0x25ad1a4):
+        // Verified against Sonolus v1.1.5 `Mod` semantics:
         // fmodf(fmodf(lhs, rhs) + rhs, rhs). In binary32, 1e308 rounds to +Inf,
         // and fmodf(fmodf(1.0, +Inf) + +Inf, +Inf) returns NaN.
         assert!(vm.execute(14).unwrap().is_nan());

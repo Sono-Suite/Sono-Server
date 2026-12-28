@@ -15,6 +15,9 @@ type RendererWorkerRequest = {
   height?: number;
   name?: string;
   skinName?: string;
+  stage?: string;
+  localSeconds?: number;
+  totalSeconds?: number;
   backend?: 'auto' | 'cpu' | 'webgpu';
   diagnostics?: boolean;
   debugValidation?: boolean;
@@ -22,6 +25,7 @@ type RendererWorkerRequest = {
   experimentalBlurMode?: 'baseline' | 'paired' | 'half-resolution';
   enabled?: boolean;
   animate?: boolean;
+  fastHud?: boolean;
   duration?: number;
   source?: File | string;
   canvas?: OffscreenCanvas;
@@ -43,6 +47,9 @@ type RendererSession = {
   rasterize_last_frame(): Uint8Array;
   load_presentation(bytes: Uint8Array): void;
   set_presentation_options(enabled: boolean, animate: boolean, duration: number): void;
+  set_chart_font(bytes: Uint8Array): void;
+  render_chart_stage_rgb(stage: string, width: number, height: number, local_seconds: number, total_seconds: number, base?: Uint8Array | null): Uint8Array;
+  set_chart_presentation_json(json: string): void;
   presentation_state_json(): string;
   gpu_frame_json(): string;
   gpu_frame_binary_json(): string;
@@ -66,6 +73,15 @@ type RendererSession = {
   set_mv_follow_runtime_background(enabled: boolean): void;
   set_diagnostics_enabled(enabled: boolean): void;
   set_watermark_enabled(enabled: boolean): void;
+};
+
+/**
+ * Watermark config export is newer than some committed WASM bundles. It is kept out of
+ * `RendererSession` until `npm --prefix web run renderer:wasm` regenerates the bindings,
+ * so the worker probes for it and reports `unsupported` instead of failing.
+ */
+type OptionalRendererSessionMethods = {
+  set_watermark_config_json?: (json: string) => void;
 };
 
 type RendererBindings = {
@@ -94,6 +110,7 @@ let previewCanvas: OffscreenCanvas | undefined;
 let gpuFailure: string | undefined;
 const gpuRecoverableErrors = new RecoverableGpuErrorBudget(3);
 let presentationEnabled = false;
+let fastHud = false;
 let displayCanvas: OffscreenCanvas | undefined;
 let displayContext: OffscreenCanvasRenderingContext2D | null | undefined;
 let displayImage: ImageData | undefined;
@@ -191,12 +208,42 @@ async function handleRequest(request: RendererWorkerRequest, requestedEpoch: num
       case 'set_presentation_options':
         requireSession().set_presentation_options(request.enabled ?? false, request.animate ?? false, request.duration ?? 180);
         presentationEnabled = request.enabled ?? false;
+        fastHud = request.fastHud === true;
+        result = true;
+        break;
+      case 'render_chart_stage': {
+        const base = request.bytes ? new Uint8Array(request.bytes) : undefined;
+        const rgb = requireSession().render_chart_stage_rgb(request.stage ?? 'intro', request.width ?? 0, request.height ?? 0, request.localSeconds ?? 0, request.totalSeconds ?? 1, base);
+        const buffer = rgb.slice().buffer;
+        result = buffer;
+        transfer = [buffer];
+        break;
+      }
+      case 'set_chart_font':
+        requireSession().set_chart_font(new Uint8Array(requireBytes(request)));
+        result = true;
+        break;
+      case 'set_chart_presentation_json':
+        requireSession().set_chart_presentation_json(request.json ?? '{}');
         result = true;
         break;
       case 'set_watermark_enabled':
         requireSession().set_watermark_enabled(request.enabled ?? true);
         result = true;
         break;
+      case 'watermark_config_support':
+        result = typeof (requireSession() as unknown as OptionalRendererSessionMethods).set_watermark_config_json === 'function';
+        break;
+      case 'set_watermark_config': {
+        const session = requireSession();
+        const setConfig = (session as unknown as OptionalRendererSessionMethods).set_watermark_config_json;
+        if (typeof setConfig !== 'function') {
+          throw new Error('This renderer build predates watermark text and size controls. Rebuild the renderer WASM with npm --prefix web run renderer:wasm.');
+        }
+        setConfig.call(session, request.json ?? '');
+        result = true;
+        break;
+      }
       case 'attach_preview_canvas':
         previewCanvas = request.canvas;
         if (gpu) {
@@ -259,6 +306,7 @@ async function handleRequest(request: RendererWorkerRequest, requestedEpoch: num
             gpu.setDirectCanvas(previewCanvas);
             gpu.setDebugValidation(false);
             gpu.setExperimentalBlurMode('baseline');
+            gpu.setFastHud(fastHud);
             const prepared = prepareBinaryGpuFrame(renderer, false, Boolean(mvGpu));
             const gpuFrame = prepared.frame;
             if (presentationEnabled && !gpuFrame.ui) {
@@ -409,6 +457,7 @@ async function handleRequest(request: RendererWorkerRequest, requestedEpoch: num
               gpu ??= await WebGpuRenderer.create();
               gpu.setDebugValidation(request.debugValidation === true);
               gpu.setExperimentalBlurMode(request.debugValidation ? (request.experimentalBlurMode ?? 'baseline') : 'baseline');
+              gpu.setFastHud(fastHud);
               const prepared = prepareBinaryGpuFrame(renderer, request.debugValidation === true && request.experimentalBlurMode === undefined, Boolean(mvGpu) && !request.debugValidation);
               const gpuFrame = prepared.frame;
               const cpuReference = request.debugValidation ? renderer.rasterize_last_frame().slice() : undefined;
@@ -633,11 +682,14 @@ function prepareBinaryGpuFrame(renderer: RendererSession, verifyLegacyJson = fal
     if (metadataMismatches.width || metadataMismatches.height || metadataMismatches.base || metadataMismatches.ui || metadataMismatches.instanceLength) {
       throw new Error(`Binary GPU frame metadata differs from the JSON oracle: ${JSON.stringify(metadataMismatches)}.`);
     }
-    const expectedBatches: [number, number, number][] = [];
+    const hasBlendColumn = (metadata.batches ?? []).some((batch) => batch.length >= 4);
+    const expectedBatches: ([number, number, number] | [number, number, number, number])[] = [];
     for (let index = 0; index < draws.length; index++) {
       const draw = draws[index];
+      const blendMode = draw.blend_mode ?? 0;
       const prior = expectedBatches[expectedBatches.length - 1];
-      if (prior && prior[0] === draw.texture) prior[2]++;
+      if (prior && prior[0] === draw.texture && (!hasBlendColumn || (prior[3] ?? 0) === blendMode)) prior[2]++;
+      else if (hasBlendColumn) expectedBatches.push([draw.texture, index, 1, blendMode]);
       else expectedBatches.push([draw.texture, index, 1]);
       for (let value = 0; value < 36; value++) {
         const binary = instance_data[index * 36 + value], jsonF32 = Math.fround(draw.params[value]);

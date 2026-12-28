@@ -1,4 +1,4 @@
-//! Draw preparation adapted from Sono-Renderer src/gpu_render.rs (MIT).
+//! Draw preparation adapted from Sono-Renderer src/gpu_render.rs (AGPL-3.0-or-later; see LICENSE and LICENSE-EXCEPTIONS.md).
 //! Uses the same evaluated FramePacket as CPU; performs no Watch execution.
 use crate::{
     browser_formats::BrowserAssets,
@@ -17,6 +17,10 @@ pub struct PreparedGpuFrame {
     pub base: [u8; 3],
     pub draws: Vec<PreparedGpuDraw>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_background_ui: Option<PreparedGpuUi>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_background_end_draw: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ui: Option<PreparedGpuUi>,
 }
 #[derive(Serialize)]
@@ -25,10 +29,12 @@ pub struct PreparedGpuUi {
     pub texture_ids: Vec<u32>,
     pub plan: crate::render_ui::UiGpuPlan,
 }
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 pub struct PreparedGpuDraw {
     pub texture: u32,
     pub params: Vec<f32>,
+    #[serde(default)]
+    pub blend_mode: u32,
 }
 #[derive(Serialize)]
 pub struct TextureInfo {
@@ -52,6 +58,7 @@ fn draw(
     mode: SkinRenderMode,
     width: u32,
     height: u32,
+    blend_mode: u32,
 ) -> PreparedGpuDraw {
     let weights = if mode == SkinRenderMode::Lightweight {
         skin_render_mode::projective_weights(&corners)
@@ -90,7 +97,11 @@ fn draw(
             0.0
         },
     ]);
-    PreparedGpuDraw { texture, params }
+    PreparedGpuDraw {
+        texture,
+        params,
+        blend_mode,
+    }
 }
 
 pub(crate) fn prepare(
@@ -108,6 +119,8 @@ pub(crate) fn prepare(
         height,
         base: [0; 3],
         draws: Vec::new(),
+        after_background_ui: None,
+        after_background_end_draw: None,
         ui: None,
     };
     if let Some((bg, quad)) = background {
@@ -131,6 +144,7 @@ pub(crate) fn prepare(
             SkinRenderMode::Standard,
             width,
             height,
+            0,
         ));
         result.draws.push(draw(
             0,
@@ -155,7 +169,12 @@ pub(crate) fn prepare(
             SkinRenderMode::Standard,
             width,
             height,
+            0,
         ));
+    }
+    let after_background_end_draw = result.draws.len() as u32;
+    if after_background_end_draw > 0 {
+        result.after_background_end_draw = Some(after_background_end_draw);
     }
     for resolved in runtime::resolve_skin_draws(&packet.display_list, &assets.skin, bindings)? {
         let d = resolved.draw;
@@ -182,6 +201,7 @@ pub(crate) fn prepare(
             mode,
             width,
             height,
+            0,
         ));
     }
     if let Some(assets) = &assets.particles {
@@ -205,6 +225,7 @@ pub(crate) fn prepare(
                         .is_some_and(|n| n <= assets.height),
                 "invalid particle atlas rectangle"
             );
+            let blend_mode = particle_blend_mode_code(d.blend_mode);
             result.draws.push(draw(
                 2,
                 runtime::gpu_transform_particle_corners(d, &packet.runtime_particle_transform),
@@ -223,6 +244,7 @@ pub(crate) fn prepare(
                 SkinRenderMode::Standard,
                 width,
                 height,
+                blend_mode,
             ));
         }
     }
@@ -231,4 +253,58 @@ pub(crate) fn prepare(
         "GPU draw count exceeds memory limit"
     );
     Ok(result)
+}
+
+fn particle_blend_mode_code(mode: crate::particles::ParticleBlendMode) -> u32 {
+    match mode {
+        crate::particles::ParticleBlendMode::Additive => 1,
+        crate::particles::ParticleBlendMode::Normal => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::particles::ParticleBlendMode;
+
+    #[test]
+    fn prepared_gpu_draw_forwards_blend_mode_and_defaults_to_normal() {
+        assert_eq!(PreparedGpuDraw::default().blend_mode, 0);
+        assert_eq!(particle_blend_mode_code(ParticleBlendMode::Normal), 0);
+        assert_eq!(particle_blend_mode_code(ParticleBlendMode::Additive), 1);
+
+        let quad = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let skin = draw(
+            0,
+            quad,
+            [0, 0, 1, 1],
+            [0.0, 0.0, 1.0, 1.0],
+            1.0,
+            [1.0; 4],
+            false,
+            false,
+            false,
+            SkinRenderMode::Standard,
+            1280,
+            720,
+            0,
+        );
+        let additive_particle = draw(
+            2,
+            quad,
+            [0, 0, 1, 1],
+            [0.0, 0.0, 1.0, 1.0],
+            1.0,
+            [1.0; 4],
+            false,
+            false,
+            false,
+            SkinRenderMode::Standard,
+            1280,
+            720,
+            particle_blend_mode_code(ParticleBlendMode::Additive),
+        );
+        assert_eq!(skin.blend_mode, 0);
+        assert_eq!(additive_particle.blend_mode, 1);
+    }
 }

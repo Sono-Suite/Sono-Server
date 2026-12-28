@@ -32,7 +32,7 @@ license. Separate written agreements and asset-specific licenses govern only
 within their scope. Preserve this notice and the linked attribution when the
 resource archive is redistributed as part of Sono-Renderer.
 
-The application software's SYP v1.1.0 ("Screw You Paperwork") license does
+The application software license does
 not apply to these assets. This notice records provenance and the
 maintainer-reported distribution authorization; it does not grant a new license
 to recipients.

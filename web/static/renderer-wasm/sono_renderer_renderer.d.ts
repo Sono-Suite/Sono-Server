@@ -29,15 +29,29 @@ export class RendererSession {
     constructor();
     presentation_state_json(): string;
     rasterize_last_frame(): Uint8Array;
+    /**
+     * Render an intro or results stage frame; `stage` is `intro` or `results`.
+     */
+    render_chart_stage_rgb(stage: string, width: number, height: number, local_seconds: number, total_seconds: number, base?: Uint8Array | null): Uint8Array;
     render_frame(frame_index: number, fps: number, width: number, height: number): Uint8Array;
     reset(): void;
+    /**
+     * Install the Noto Sans JP font used by chart intro/results text (wasm builds only).
+     */
+    set_chart_font(bytes: Uint8Array): void;
+    set_chart_presentation_json(json: string): void;
     set_diagnostics_enabled(enabled: boolean): void;
     set_engine_option_overrides_json(overrides_json: string): void;
     set_mv_follow_runtime_background(enabled: boolean): void;
     set_mv_frame_metadata(width: number, height: number): void;
     set_mv_frame_rgba(width: number, height: number, rgba: Uint8Array, brightness_percent: number): void;
     set_presentation_options(enabled: boolean, animate_score: boolean, duration: number): void;
+    set_watermark_config_json(json: string): void;
     set_watermark_enabled(enabled: boolean): void;
+    /**
+     * Select `default`, `custom_with_default`, `custom_only`, or `none`.
+     */
+    set_watermark_mode(mode: string): void;
     texture_bytes(id: number): Uint8Array;
     texture_info_json(): string;
 }
@@ -72,15 +86,20 @@ export interface InitOutput {
     readonly renderersession_new: () => number;
     readonly renderersession_presentation_state_json: (a: number) => [number, number, number, number];
     readonly renderersession_rasterize_last_frame: (a: number) => [number, number, number, number];
+    readonly renderersession_render_chart_stage_rgb: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly renderersession_render_frame: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly renderersession_reset: (a: number) => void;
+    readonly renderersession_set_chart_font: (a: number, b: number, c: number) => [number, number];
+    readonly renderersession_set_chart_presentation_json: (a: number, b: number, c: number) => [number, number];
     readonly renderersession_set_diagnostics_enabled: (a: number, b: number) => void;
     readonly renderersession_set_engine_option_overrides_json: (a: number, b: number, c: number) => [number, number];
     readonly renderersession_set_mv_follow_runtime_background: (a: number, b: number) => [number, number];
     readonly renderersession_set_mv_frame_metadata: (a: number, b: number, c: number) => [number, number];
     readonly renderersession_set_mv_frame_rgba: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly renderersession_set_presentation_options: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly renderersession_set_watermark_config_json: (a: number, b: number, c: number) => [number, number];
     readonly renderersession_set_watermark_enabled: (a: number, b: number) => void;
+    readonly renderersession_set_watermark_mode: (a: number, b: number, c: number) => [number, number];
     readonly renderersession_texture_bytes: (a: number, b: number) => [number, number, number, number];
     readonly renderersession_texture_info_json: (a: number) => [number, number, number, number];
     readonly __wbindgen_externrefs: WebAssembly.Table;

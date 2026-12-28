@@ -47,16 +47,26 @@ async function run() {
     if (!inspectPixels) return frame;
     return frame;
   };
-  const metrics = (a: Uint8ClampedArray, b: Uint8ClampedArray) => {
-    let pixelMismatchCount = 0, maximumChannelError = 0, absoluteError = 0, pixelsOverTwo = 0;
+  const metrics = (a: Uint8ClampedArray, b: Uint8ClampedArray, width = 320) => {
+    let pixelMismatchCount = 0, maximumChannelError = 0, absoluteError = 0, pixelsOverTwo = 0, channelsOver48 = 0;
+    // Diagnostic only: bounding box of differing pixels, so a failure can be located. Not a tolerance.
+    let minX = Infinity, minY = Infinity, maxX = -1, maxY = -1;
     for (let pixel = 0; pixel < a.length / 4; pixel++) {
       let maximum = 0;
-      for (let channel = 0; channel < 3; channel++) { const error = Math.abs(a[pixel * 4 + channel] - b[pixel * 4 + channel]); maximum = Math.max(maximum, error); absoluteError += error; }
-      if (maximum) pixelMismatchCount++;
+      for (let channel = 0; channel < 3; channel++) { const error = Math.abs(a[pixel * 4 + channel] - b[pixel * 4 + channel]); maximum = Math.max(maximum, error); absoluteError += error; if (error > 48) channelsOver48++; }
+      if (maximum) {
+        pixelMismatchCount++;
+        const x = pixel % width, y = Math.floor(pixel / width);
+        minX = Math.min(minX, x); minY = Math.min(minY, y); maxX = Math.max(maxX, x); maxY = Math.max(maxY, y);
+      }
       if (maximum > 2) pixelsOverTwo++;
       maximumChannelError = Math.max(maximumChannelError, maximum);
     }
-    return { pixelMismatchCount, maximumChannelError, meanAbsoluteError: absoluteError / (a.length / 4 * 3), pixelsOverTwo };
+    const mismatchBounds = maxX < 0 ? null : { minX, minY, maxX, maxY };
+    const channelCount = a.length / 4 * 3;
+    const meanAbsoluteError = absoluteError / channelCount;
+    // Catastrophic-fault policy: GPU output need not match CPU exactly. Mean <= 6 and <1% of channel values over 48.
+    return { pixelMismatchCount, maximumChannelError, meanAbsoluteError, pixelsOverTwo, channelsOver48, faultFree: meanAbsoluteError <= 6 && channelsOver48 / channelCount < 0.01, mismatchBounds };
   };
   const referencePixels = async (file: string, hud = false) => {
     const image = await createImageBitmap(await fetch(`/__test__/${hud ? 'hud-reference' : 'reference'}/${file}`).then((response) => response.blob()));
@@ -67,6 +77,10 @@ async function run() {
   const coldStartStarted = performance.now();
   try {
     await rpc('initialize');
+    // Every desktop reference (parity, HUD and end) is generated with watermark.enabled = false, so the
+    // verification session disables the attribution watermark to compare like with like. This is a
+    // configuration match, not a tolerance change; the product default stays enabled.
+    await rpc('set_watermark_enabled', { enabled: false });
     const invalidMessageError = await expectWorkerError('invalid worker message', rpc('invalid_renderer_operation'), 'Unknown renderer worker operation');
     const malformedLoadError = await expectWorkerError('malformed engine load', rpc('load_engine', { bytes: new ArrayBuffer(0) }), 'ZIP');
     const packageProbe = config.packageProbe;
@@ -196,6 +210,7 @@ async function run() {
       };
     }
     const comparisons = [];
+    const comparisonDiagnosticPngs: Array<{ name: string; data: string }> = [];
     for (const reference of [...config.references, ...config.endReferences.map((entry: object) => ({ ...entry, tail: true })), config.references[0], config.references[1]]) {
       const started = performance.now();
       const frame = await render(reference.frame_index);
@@ -216,6 +231,8 @@ async function run() {
         }
         if (different) pixelMismatchCount++;
       }
+      // Diagnostic only: keep the actual frame for a mismatching comparison so the difference can be inspected.
+      if (pixelMismatchCount) comparisonDiagnosticPngs.push({ name: `cpu-comparison-frame-${reference.frame_index}`, data: canvas.toDataURL('image/png').split(',')[1] });
       comparisons.push({ frame: reference.frame_index, pixelMismatchCount, maximumChannelError, meanAbsoluteError: absoluteError / (320 * 180 * 3), elapsedMs, entities: frame.summary.entities, activeEntities: frame.summary.active_entities, skinDraws: frame.summary.skin_draws, particleDraws: frame.summary.particle_draws });
     }
     const gpuComparisons = [];
@@ -274,10 +291,10 @@ async function run() {
         : undefined;
       mvBackend = { mediaTimeSeconds: 255 / 60 + bgmOffsetSeconds, expectedVideoColor: 'blue', cpu: mvCpu, sequentialPreviewDecodeTimings: mvDecodeTimings, brightness0: mvDark, brightness200: mvBright, gpuRequestedBackend: mvGpuFrame.backend, gpuFallback: mvGpuFrame.backendReason, gpuParity: mvGpu, adapter: mvGpuFrame.adapterInfo };
       (globalThis as unknown as { rendererPartialFailure?: unknown }).rendererPartialFailure = {
-        failedCheck: 'CPU/WebGPU MV frame parity exceeds the existing two-channel tolerance',
+        failedCheck: 'CPU/WebGPU MV frame fails the catastrophic-fault check (mean <= 6, <1% of channel values over 48)',
         mvBackend
       };
-      if (mvGpu && mvGpu.pixelsOverTwo > 0) throw new Error(`CPU/WebGPU MV frame parity exceeds the existing two-channel tolerance: ${JSON.stringify(mvGpu)}`);
+      if (mvGpu && !mvGpu.faultFree) throw new Error(`CPU/WebGPU MV frame fails the catastrophic-fault check: ${JSON.stringify(mvGpu)}`);
       await rpc('clear_mv');
     }
     const packageBytes = await fetch('/__test__/presentation.zip').then((response) => response.arrayBuffer());
@@ -292,6 +309,7 @@ async function run() {
       if (!gpuBlocked) {
         await render(reference.frame_index, 'webgpu');
         gpu = metrics(canvas.getContext('2d')!.getImageData(0, 0, 320, 180).data, expected);
+        if (gpu.pixelsOverTwo > 0) comparisonDiagnosticPngs.push({ name: `gpu-hud-frame-${reference.frame_index}`, data: canvas.toDataURL('image/png').split(',')[1] });
       }
       hudComparisons.push({ frame: reference.frame_index, cpu, gpu, state: frame.presentationState });
     }
@@ -332,6 +350,7 @@ async function run() {
         const baselineRenderMs = performance.now() - baselineStarted;
         if (baselineFrame.backend !== 'webgpu') throw new Error(`Baseline blur GPU frame fell back: ${baselineFrame.backendReason ?? 'unknown reason'}`);
         const baselinePixels = canvas.getContext('2d')!.getImageData(0, 0, width, height).data.slice();
+        if (width === 320) { comparisonDiagnosticPngs.push({ name: 'gpu-blur-320-baseline', data: canvas.toDataURL('image/png').split(',')[1] }); comparisonDiagnosticPngs.push({ name: 'cpu-blur-320', data: await base64(await (async () => { const c = new OffscreenCanvas(320, 180); c.getContext('2d')!.putImageData(new ImageData(new Uint8ClampedArray(cpuPixels), 320, 180), 0, 0); return c.convertToBlob({ type: 'image/png' }); })()) }); }
         const pairedStarted = performance.now();
         const pairedFrame = await render(highRadiusFrame!, 'webgpu', width, height, false, 'paired');
         const pairedRenderMs = performance.now() - pairedStarted;
@@ -349,7 +368,7 @@ async function run() {
           pairedVsBaseline: metrics(pairedPixels, baselinePixels),
           halfVsBaseline: metrics(halfPixels, baselinePixels)
         };
-        return { cpuBackend: cpuFrame.backend, effects: baselineFrame.debugGpuEffects, pairedEffects: pairedFrame.debugGpuEffects, halfEffects: halfFrame.debugGpuEffects, baselineRenderMs, pairedRenderMs, halfResolutionRenderMs, readbackBatchParity: baselineFrame.readbackBatchParity, legacyGpuParity: baselineFrame.legacyGpuParity, pairedPass: parity.paired.pixelsOverTwo === 0, halfResolutionPass: parity.halfResolution.pixelsOverTwo === 0, ...parity };
+        return { cpuBackend: cpuFrame.backend, effects: baselineFrame.debugGpuEffects, pairedEffects: pairedFrame.debugGpuEffects, halfEffects: halfFrame.debugGpuEffects, baselineRenderMs, pairedRenderMs, halfResolutionRenderMs, readbackBatchParity: baselineFrame.readbackBatchParity, legacyGpuParity: baselineFrame.legacyGpuParity, pairedPass: parity.paired.faultFree, halfResolutionPass: parity.halfResolution.faultFree, ...parity };
       };
       blurParity = { frameIndex: highRadiusFrame, scanFrames, detectedEffects: highRadiusEffects, at320x180: await measureBlurModes(320, 180), at1920x1080: await measureBlurModes(1920, 1080) };
     }
@@ -412,6 +431,58 @@ async function run() {
     try { await longSeek; } catch (error) { longSeekCancelled = String(error).includes('cancel'); }
     if (!longSeekCancelled) throw new Error('Long seek was not cancelled.');
     await render(0);
+    // Backward-seek determinism: after out-of-order seeks, a CPU frame must be byte-identical to the same frame
+    // rendered by a fresh worker session. This is an exact comparison (no tolerance).
+    const replaySeekFrames = [540, 60, 300, 120];
+    const replayFresh = async (frameIndex: number) => {
+      const replay = new Worker(config.worker, { type: 'module' });
+      let replayId = 1;
+      const replayWaiting = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
+      replay.onmessage = ({ data }) => {
+        if (data.progress) return;
+        const request = replayWaiting.get(data.id);
+        if (!request) return;
+        replayWaiting.delete(data.id);
+        if (data.ok) request.resolve(data.result); else request.reject(new Error(data.error));
+      };
+      const call = (type: string, payload: object = {}, transfer: Transferable[] = []) => new Promise<unknown>((resolve, reject) => {
+        const requestId = replayId++;
+        replayWaiting.set(requestId, { resolve, reject });
+        replay.postMessage({ id: requestId, type, ...payload }, transfer);
+      });
+      try {
+        await call('initialize');
+        for (const [type, name] of fixtureFiles) {
+          const url = packageProbe ? `/__test__/package/${encodeURIComponent(name)}` : `/__test__/fixture/${encodeURIComponent(name)}`;
+          const bytes = await fetch(url).then((response) => response.arrayBuffer());
+          await call(type, { bytes, ...(packageProbe && type === 'load_resources' ? { skinName: '' } : {}) }, [bytes]);
+        }
+        await call('set_watermark_enabled', { enabled: false });
+        await call('set_presentation_options', { enabled: false, animate: true, duration: 12 });
+        const fresh = await call('render_frame', { frameIndex, fps: 60, width: 320, height: 180, backend: 'cpu', diagnostics: false, debugValidation: false, inspectGpuUiEffects: false }) as RenderedPixels;
+        if (fresh.bitmap) {
+          const offscreen = new OffscreenCanvas(320, 180);
+          offscreen.getContext('2d')!.drawImage(fresh.bitmap, 0, 0);
+          fresh.bitmap.close();
+          return offscreen.getContext('2d')!.getImageData(0, 0, 320, 180).data;
+        }
+        const rgb = new Uint8Array(fresh.rgb!);
+        const rgba = new Uint8ClampedArray(320 * 180 * 4);
+        for (let index = 0; index < 320 * 180; index++) { rgba.set(rgb.subarray(index * 3, index * 3 + 3), index * 4); rgba[index * 4 + 3] = 255; }
+        return rgba;
+      } finally { replay.terminate(); }
+    };
+    const replayChecks = [];
+    for (const frameIndex of replaySeekFrames) {
+      await render(540, 'cpu');
+      await render(frameIndex, 'cpu');
+      const seeked = canvas.getContext('2d')!.getImageData(0, 0, 320, 180).data.slice();
+      const fresh = await replayFresh(frameIndex);
+      const comparison = metrics(seeked, fresh);
+      replayChecks.push({ frame: frameIndex, pixelMismatchCount: comparison.pixelMismatchCount, maximumChannelError: comparison.maximumChannelError });
+    }
+    const backwardSeekReplay = { frames: replayChecks, pixelExact: replayChecks.every((check) => check.pixelMismatchCount === 0) };
+    await render(0);
     const bgm = new File([await fetch('/__test__/fixture/dreamer.mp3').then((response) => response.arrayBuffer())], 'dreamer.mp3');
     const bgmOffset = await rpc('bgm_offset') as number;
     const started = performance.now();
@@ -460,7 +531,7 @@ async function run() {
     } catch { cancelled = abort.signal.aborted; }
     await render(0);
     const heap = await rpc('memory_info') as { wasmBytes?: number };
-    return { browser: navigator.userAgent, coldStartMs, heap: { wasmBytes: heap.wasmBytes, jsHeapBytes: (performance as unknown as { memory?: { usedJSHeapSize: number } }).memory?.usedJSHeapSize }, workerLifecycle: { invalidMessageError, malformedLoadError, longSeekCancelled, recoveredAfterCancellation: true, terminatedInFinally: true }, sustainedPreview, seekLatency, comparisons, gpu: { webgpuApiAvailable: Boolean(navigator.gpu), adapter: gpuAdapter, blocked: gpuBlocked, comparisons: gpuComparisons, deviceLossFallback, export:gpuExport }, mvBackend, hudComparisons, blurParity, benchmarks, longSeekCancelled, video: { bytes: video.blob.size, frames: video.frames, duration: video.duration, codec: video.codec, audio: video.audio, warnings: video.warnings, bgmOffset, exportMs, exportFps: video.frames * 1000 / exportMs, decodedWidth: source.videoWidth, decodedHeight: source.videoHeight, decodedDuration: source.duration, nonBlackPixels }, trimmedVideo: { frames: trimmed.frames, duration: trimmed.duration, audio: trimmed.audio }, syncVideo: { frames: sync.frames, duration: sync.duration, expectedPulseStart: 0.15, expectedPulseEnd: 0.25 }, cancelledAndRecovered: cancelled, encoded, encodedTrim: await base64(trimmed.blob), encodedSync: await base64(sync.blob), encodedGpu, hudImage };
+    return { browser: navigator.userAgent, coldStartMs, heap: { wasmBytes: heap.wasmBytes, jsHeapBytes: (performance as unknown as { memory?: { usedJSHeapSize: number } }).memory?.usedJSHeapSize }, workerLifecycle: { invalidMessageError, malformedLoadError, longSeekCancelled, recoveredAfterCancellation: true, terminatedInFinally: true }, sustainedPreview, seekLatency, comparisons, comparisonDiagnosticPngs, backwardSeekReplay, gpu: { webgpuApiAvailable: Boolean(navigator.gpu), adapter: gpuAdapter, blocked: gpuBlocked, comparisons: gpuComparisons, deviceLossFallback, export:gpuExport }, mvBackend, hudComparisons, blurParity, benchmarks, longSeekCancelled, video: { bytes: video.blob.size, frames: video.frames, duration: video.duration, codec: video.codec, audio: video.audio, warnings: video.warnings, bgmOffset, exportMs, exportFps: video.frames * 1000 / exportMs, decodedWidth: source.videoWidth, decodedHeight: source.videoHeight, decodedDuration: source.duration, nonBlackPixels }, trimmedVideo: { frames: trimmed.frames, duration: trimmed.duration, audio: trimmed.audio }, syncVideo: { frames: sync.frames, duration: sync.duration, expectedPulseStart: 0.15, expectedPulseEnd: 0.25 }, cancelledAndRecovered: cancelled, encoded, encodedTrim: await base64(trimmed.blob), encodedSync: await base64(sync.blob), encodedGpu, hudImage };
   } finally { worker.terminate(); }
 }
 

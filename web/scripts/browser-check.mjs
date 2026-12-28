@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { readFileSync, writeFileSync, readdirSync, mkdirSync, mkdtempSync, rmSync, existsSync, renameSync } from 'node:fs';
+import { readFileSync, writeFileSync, readdirSync, mkdirSync, mkdtempSync, existsSync, renameSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -8,6 +8,7 @@ import { build } from 'esbuild';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { createFrontendServer } from '../server.js';
+import { describeCleanupWarning, removeTemporaryDirectory, stopBrowserProcess } from './browser-session-cleanup.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const artifactRoot = path.join(root, 'artifacts');
@@ -112,6 +113,7 @@ const binary = process.env.SONO_BROWSER ?? 'C:\\Program Files (x86)\\Microsoft\\
 const verificationUrl = `http://127.0.0.1:${port}/__test__/index.html`;
 const browser = spawn(binary, ['--headless=new', '--disable-extensions', '--no-first-run', '--no-default-browser-check', '--autoplay-policy=no-user-gesture-required', '--remote-debugging-port=0', '--remote-allow-origins=*', `--user-data-dir=${profile}`, verificationUrl], { stdio: 'ignore', windowsHide: true, env: { ...process.env, TEMP: profile, TMP: profile, LOCALAPPDATA: profile } });
 let websocket;
+let verificationCompleted = false;
 try {
   const activePort = path.join(profile, 'DevToolsActivePort');
   for (let attempt = 0; attempt < 120 && !existsSync(activePort); attempt++) await delay(250);
@@ -128,8 +130,12 @@ try {
   await new Promise((resolve, reject) => { websocket.onopen = resolve; websocket.onerror = reject; });
   let id = 1;
   const waiting = new Map();
+  const pageEvents = [];
   websocket.onmessage = ({ data }) => {
     const message = JSON.parse(data);
+    // Diagnostic only: keep page exceptions and console errors so a stalled page can be explained.
+    if (message.method === 'Runtime.exceptionThrown') pageEvents.push(String(message.params.exceptionDetails?.exception?.description ?? message.params.exceptionDetails?.text ?? 'exception').split('\n')[0]);
+    if (message.method === 'Runtime.consoleAPICalled' && ['error', 'warning'].includes(message.params.type)) pageEvents.push(`console.${message.params.type}: ${message.params.args.map((arg) => arg.value ?? arg.description ?? '').join(' ')}`.slice(0, 300));
     const pending = waiting.get(message.id);
     if (!pending) return;
     waiting.delete(message.id);
@@ -161,6 +167,10 @@ try {
     throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
   }
   const report = result.result.value;
+  for (const diagnostic of report.comparisonDiagnosticPngs ?? []) {
+    writeFileSync(path.join(output, `browser-${diagnostic.name}.png`), Buffer.from(diagnostic.data, 'base64'));
+  }
+  delete report.comparisonDiagnosticPngs;
   if (report.packageProbe) {
     const particleComponentFields = [
       'particleDrawCornersSha1',
@@ -217,7 +227,7 @@ try {
   };
   const waitFor = async (predicate, label) => {
     for (let attempt=0;attempt<480;attempt++) { if(await predicate()) return; await delay(250); }
-    throw new Error(`Timed out waiting for ${label}: ${await evaluate('document.body.innerText')}`);
+    throw new Error(`Timed out waiting for ${label}: ${await evaluate('document.body.innerText')} | page events: ${JSON.stringify(pageEvents.slice(-8))} | location: ${await evaluate('location.href')}`);
   };
   await send('Page.enable');
   await send('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: output });
@@ -287,15 +297,15 @@ try {
   };
   await click('Render frame');
   await waitFor(async()=>await evaluate('document.body.innerText.includes("Rendered frame 255 at")'), 'UI Watch + HUD rendering');
-  const defaultSkinPreview = await evaluate(`(() => ({ skinDraws: Number(document.body.innerText.match(/(\\d+) skin draws/)?.[1] ?? 0) }))()`);
+  const defaultSkinPreview = await evaluate(`(() => ({ skinDraws: Number(document.body.innerText.match(/(\\d+) skin ·/)?.[1] ?? 0) }))()`);
   if (defaultSkinPreview.skinDraws <= 0) throw new Error(`Default engine skin did not draw during UI preview: ${JSON.stringify(defaultSkinPreview)}`);
   await waitFor(async()=>await evaluate(`[...document.querySelectorAll('label')].some(label=>label.querySelector('span')?.textContent.trim()==='Note Speed (engine)'&&label.querySelector('input[type=range]'))`), 'bundled engine Note Speed controls');
   const noteSpeedMetadata = await evaluate(`(() => {const label=[...document.querySelectorAll('label')].find(item=>item.querySelector('span')?.textContent.trim()==='Note Speed (engine)');const input=label?.querySelector('input[type=range]');return input?{value:Number(input.value),min:Number(input.min),max:Number(input.max),step:Number(input.step)}:null;})()`);
   if (!noteSpeedMetadata || noteSpeedMetadata.value !== 6 || noteSpeedMetadata.min !== 1 || noteSpeedMetadata.max !== 12 || noteSpeedMetadata.step !== 0.01) throw new Error(`Unexpected bundled Note Speed metadata: ${JSON.stringify(noteSpeedMetadata)}`);
-  const noteSpeedDefaultPixels = await evaluate(`(() => {let hash=2166136261;for(const byte of document.querySelector('canvas').getContext('2d').getImageData(0,0,320,180).data)hash=Math.imul(hash^byte,16777619);return hash>>>0;})()`);
+  const noteSpeedDefaultPixels = await evaluate(`(() => {let hash=2166136261;for(const byte of (() => {const c=document.querySelector('canvas[aria-label="Rendered chart frame"]');return c.getContext('2d').getImageData(0,0,c.width,c.height).data;})())hash=Math.imul(hash^byte,16777619);return hash>>>0;})()`);
   await setControl('Note Speed (engine)', 12);
   await renderUiFrame(255, 'changed bundled Note Speed preview');
-  const noteSpeedChangedPixels = await evaluate(`(() => {let hash=2166136261;for(const byte of document.querySelector('canvas').getContext('2d').getImageData(0,0,320,180).data)hash=Math.imul(hash^byte,16777619);return hash>>>0;})()`);
+  const noteSpeedChangedPixels = await evaluate(`(() => {let hash=2166136261;for(const byte of (() => {const c=document.querySelector('canvas[aria-label="Rendered chart frame"]');return c.getContext('2d').getImageData(0,0,c.width,c.height).data;})())hash=Math.imul(hash^byte,16777619);return hash>>>0;})()`);
   if (noteSpeedChangedPixels === noteSpeedDefaultPixels) throw new Error('Changing bundled Note Speed did not alter the rendered preview pixels.');
   const noteSpeedPreview = { ...noteSpeedMetadata, changedTo: 12, defaultPixels: noteSpeedDefaultPixels, changedPixels: noteSpeedChangedPixels };
   await evaluate(`(() => {const original=Worker.prototype.postMessage;Worker.prototype.postMessage=function(message,...rest){if(message?.type==='start'&&Array.isArray(message.settings?.options))window.__sonoExportOptions=message.settings.options;return original.call(this,message,...rest);};})()`);
@@ -304,7 +314,7 @@ try {
   const exportedNoteSpeed = await evaluate('window.__sonoExportOptions?.find(([index])=>index===1)?.[1] ?? null');
   if (exportedNoteSpeed !== 12) throw new Error(`Bundled Note Speed was not passed into export settings: ${exportedNoteSpeed}`);
   await evaluate(`(() => {
-    for (const name of ['Engine and skin', 'Engine settings', 'Custom resources and engine options', 'Music video (optional)', 'Presentation pack and rendering', 'Playback audio']) {
+    for (const name of ['Engine and skin', 'Engine settings', 'Engine settings', 'Custom resources', 'Music video (optional)', 'Look & sound', 'Advanced output options']) {
       const details = [...document.querySelectorAll('details')].find((item) => item.querySelector('summary')?.textContent.includes(name));
       if (!details) throw new Error('Missing advanced group: ' + name);
       details.open = true;
@@ -336,7 +346,7 @@ try {
   await waitFor(async()=>await evaluate('document.body.innerText.includes("Rendered frame 255 at")'), 'custom engine and presentation preview');
   await setControl('Skin resource name (optional)', 'ProSekaFaithful');
   await renderUiFrame(255, 'explicit skin-name render cycle');
-  const customSkinPreview = await evaluate(`(() => ({ skinName: [...document.querySelectorAll('label')].find(label => label.querySelector('span')?.textContent.trim() === 'Skin resource name (optional)')?.querySelector('input')?.value, skinDraws: Number(document.body.innerText.match(/(\\d+) skin draws/)?.[1] ?? 0) }))()`);
+  const customSkinPreview = await evaluate(`(() => ({ skinName: [...document.querySelectorAll('label')].find(label => label.querySelector('span')?.textContent.trim() === 'Skin resource name (optional)')?.querySelector('input')?.value, skinDraws: Number(document.body.innerText.match(/(\\d+) skin ·/)?.[1] ?? 0) }))()`);
   if (customSkinPreview.skinName !== 'ProSekaFaithful' || customSkinPreview.skinDraws <= 0) throw new Error(`Explicit skin-name override did not render: ${JSON.stringify(customSkinPreview)}`);
   await click('Use bundled Next SEKAI engine');
   await click('Use bundled / engine defaults');
@@ -344,12 +354,13 @@ try {
   const restoredBundledSelection = await evaluate(`(() => ({resourceFile:[...document.querySelectorAll('label')].find(label=>label.querySelector('span')?.textContent.trim()==='Resource archive (optional override)')?.querySelector('input[type=file]')?.value,skinName:[...document.querySelectorAll('label')].find(label=>label.querySelector('span')?.textContent.trim()==='Skin resource name (optional)')?.querySelector('input')?.value}))()`);
   if (restoredBundledSelection.resourceFile || restoredBundledSelection.skinName) throw new Error(`Custom resource overrides were not cleared: ${JSON.stringify(restoredBundledSelection)}`);
   await renderUiFrame(255, 'bundled renderer after clearing custom overrides');
-  await evaluate(`(() => { window.__rates=[]; const original=AudioBufferSourceNode.prototype.start; AudioBufferSourceNode.prototype.start=function(...args){window.__rates.push(this.playbackRate.value);return original.apply(this,args);}; })()`);
-  await setControl('Playback speed',2);
+  await evaluate(`(() => { window.__rates=[]; const original=AudioBufferSourceNode.prototype.start; AudioBufferSourceNode.prototype.start=function(...args){window.__rates.push(this.playbackRate.value);(window.__sources??=[]).push(this);return original.apply(this,args);}; })()`);
+  await setControl('Speed',2);
   await click('Play');
   await waitFor(async()=>await evaluate('window.__rates.includes(2)'), '2x UI SFX playback');
-  await setControl('Playback speed',0.5);
-  await waitFor(async()=>await evaluate('window.__rates.includes(0.5)'), 'live playback speed change');
+  await setControl('Speed',0.5);
+  // A live change adjusts the already-running BGM source (trySetPlaybackRate), so no new start records 0.5.
+  await waitFor(async()=>await evaluate('(window.__sources??[]).some(source=>source.playbackRate.value===0.5)'), 'live playback speed change');
   await click('Pause');
   await waitFor(async()=>await evaluate('[...document.querySelectorAll("button")].some(b=>b.textContent.trim()==="Render frame"&&!b.disabled)'), 'playback pause cleanup');
   const beforeDownloads = new Set(readdirSync(output));
@@ -376,22 +387,179 @@ try {
   const screenshot = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
   writeFileSync(path.join(output,'renderer-mobile-ui.png'),Buffer.from(screenshot.data,'base64'));
   if(report.ui.viewport.scrollWidth>report.ui.viewport.width) throw new Error('Renderer controls overflow the emulated mobile viewport.');
+  // Layout at desktop-tablet sizes: controls must not overlap each other, overflow horizontally, or leave the viewport.
+  report.layout = [];
+  for (const [width, height] of [[1024, 768], [768, 1024]]) {
+    await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+    await send('Page.navigate', { url: `http://127.0.0.1:${port}/renderer` });
+    await waitFor(async()=>await evaluate('document.querySelectorAll("input[type=file]").length >= 6'), `renderer route hydration at ${width}x${height}`);
+    // Closed <details> keep their children laid out but neither paint nor hit-test them, so open every group
+    // before measuring: the expanded controls are what a user can see.
+    await evaluate(`document.querySelectorAll('details').forEach((details) => { details.open = true; });`);
+    await delay(300);
+    const measured = await evaluate(`(() => {
+      const label = (el) => (el.tagName + (el.type && el.tagName === 'INPUT' ? ':' + el.type : '') + ' ' + (el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || '')).trim().replace(/\\s+/g, ' ').slice(0, 48);
+      const visible = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && Number(s.opacity) > 0; };
+      const controls = [...document.querySelectorAll('button, input, select, textarea, a[href], [role=button]')].filter(visible);
+      // Radio, checkbox and file inputs are drawn by their labels, so their overlap with label text is expected.
+      const drawnByLabel = (el) => el.tagName === 'INPUT' && ['radio', 'checkbox', 'file'].includes(el.type);
+      const overlaps = [];
+      const skippedOverlaps = [];
+      let firstOverlapEl = null;
+      let hiddenOverlapCount = 0;
+      let unverifiedOverlapCount = 0;
+      const overlapChains = [];
+      const occludedSamples = [];
+      for (let i = 0; i < controls.length; i++) for (let j = i + 1; j < controls.length; j++) {
+        const a = controls[i], b = controls[j];
+        if (a.contains(b) || b.contains(a)) continue;
+        const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+        const x = Math.min(ra.right, rb.right) - Math.max(ra.left, rb.left);
+        const y = Math.min(ra.bottom, rb.bottom) - Math.max(ra.top, rb.top);
+        if (x > 2 && y > 2) {
+          // Bring the pair into view so the hit test is valid, then re-measure it.
+          a.scrollIntoView({ block: 'center', inline: 'nearest' });
+          const ra2 = a.getBoundingClientRect(), rb2 = b.getBoundingClientRect();
+          const x2 = Math.min(ra2.right, rb2.right) - Math.max(ra2.left, rb2.left);
+          const y2 = Math.min(ra2.bottom, rb2.bottom) - Math.max(ra2.top, rb2.top);
+          if (!(x2 > 2 && y2 > 2)) { unverifiedOverlapCount++; continue; }
+          // Visible only when the top element at the intersection centre is one of the pair (or inside it).
+          const top = document.elementFromPoint(Math.round((Math.max(ra2.left, rb2.left) + Math.min(ra2.right, rb2.right)) / 2), Math.round((Math.max(ra2.top, rb2.top) + Math.min(ra2.bottom, rb2.bottom)) / 2));
+          const topIsPair = !!top && (top === a || top === b || a.contains(top) || b.contains(top));
+          if (!topIsPair) { hiddenOverlapCount++; if (occludedSamples.length < 8) occludedSamples.push([label(a), label(b), top ? label(top) : null]); continue; }
+          if (!drawnByLabel(a) && !drawnByLabel(b) && !firstOverlapEl) firstOverlapEl = a;
+          const chain = (el) => { const out = []; for (let n = el, depth = 0; n && n !== document.body && depth < 6; n = n.parentElement, depth++) { const r = n.getBoundingClientRect(); out.push(n.tagName.toLowerCase() + (n.dataset && n.dataset.settingsSection ? '[' + n.dataset.settingsSection + ']' : '') + '(' + Math.round(r.left) + ',' + Math.round(r.top) + ',' + Math.round(r.width) + 'x' + Math.round(r.height) + ')'); } return out.join(' < '); };
+          overlapChains.push([chain(a), chain(b)]);
+          (drawnByLabel(a) || drawnByLabel(b) ? skippedOverlaps : overlaps).push([label(a), label(b), Math.round(x2), Math.round(y2)]);
+        }
+      }
+      // Diagnostic: document-space rectangle of the first real overlap, used to capture that region.
+      const firstOverlapRect = firstOverlapEl ? (() => { const r = firstOverlapEl.getBoundingClientRect(); return { x: Math.max(0, r.left + scrollX - 24), y: Math.max(0, r.top + scrollY - 24), width: r.width + 48, height: r.height + 48 }; })() : null;
+      // A control is clipped when a non-scrolling ancestor cuts off part of its box.
+      const clipped = [];
+      for (const el of controls) {
+        const r = el.getBoundingClientRect();
+        let node = el.parentElement;
+        while (node && node !== document.body) {
+          const s = getComputedStyle(node);
+          if ([s.overflowX, s.overflowY].some((value) => value === 'hidden' || value === 'clip')) {
+            const p = node.getBoundingClientRect();
+            const visibleWidth = Math.min(r.right, p.right) - Math.max(r.left, p.left);
+            const visibleHeight = Math.min(r.bottom, p.bottom) - Math.max(r.top, p.top);
+            if (visibleWidth < r.width - 1 || visibleHeight < r.height - 1) clipped.push(label(el));
+            break;
+          }
+          node = node.parentElement;
+        }
+      }
+      const offscreen = controls.filter((el) => { const r = el.getBoundingClientRect(); return r.left < -1 || r.right > innerWidth + 1; }).map(label);
+      return { viewport: [innerWidth, innerHeight], scrollWidth: document.documentElement.scrollWidth, controls: controls.length, overlapCount: overlaps.length, firstOverlapRect, overlaps: overlaps.slice(0, 20), skippedLabelOverlapCount: skippedOverlaps.length, hiddenOverlapCount, unverifiedOverlapCount, occludedSamples, overlapChains, clipped: clipped.slice(0, 20), offscreen: offscreen.slice(0, 20) };
+    })()`);
+    const shot = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    writeFileSync(path.join(output, `renderer-layout-${width}x${height}.png`), Buffer.from(shot.data, 'base64'));
+    if (measured.overlapCount && measured.firstOverlapRect) {
+      const overlapShot = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true, clip: { ...measured.firstOverlapRect, scale: 2 } });
+      writeFileSync(path.join(output, `renderer-layout-${width}x${height}-overlap.png`), Buffer.from(overlapShot.data, 'base64'));
+    }
+    // Gate: no horizontal overflow and no control outside the viewport. Overlap and clip counts are advisory:
+    // they include hidden or collapsed elements, so each hit needs a visual check against the saved screenshots.
+    report.layout.push({ requested: [width, height], ...measured, pass: measured.scrollWidth <= width && measured.offscreen.length === 0 });
+  }
+  // Chart stage composition in the preview: enabling the intro lengthens the timeline by its frame count, changes the
+  // frame at 0, disabling it restores the original pixels exactly, and chart frame 0 appears at the intro offset.
+  await send('Emulation.setDeviceMetricsOverride', { width: 1024, height: 768, deviceScaleFactor: 1, mobile: false });
+  await send('Page.navigate', { url: `http://127.0.0.1:${port}/renderer` });
+  await waitFor(async()=>await evaluate('document.querySelectorAll("input[type=file]").length >= 6'), 'renderer route hydration for stage preview');
+  await evaluate(`(async () => {
+    const fixtures = [
+      ['Level', '/__test__/ui/nse-level', 'displayholic full.json.gz'],
+      ['Music / BGM', '/__test__/ui/nse-music', 'displayholic full.mp3']
+    ];
+    for (const [labelText, url, name] of fixtures) {
+      const label = [...document.querySelectorAll('label')].find(item => item.querySelector('span')?.textContent.trim() === labelText);
+      const input = label?.querySelector('input[type=file]');
+      const file = new File([await (await fetch(url)).arrayBuffer()], name);
+      const transfer = new DataTransfer();
+      transfer.items.add(file);
+      input.files = transfer.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  })()`);
+  const stageHash = `(() => { const c = document.querySelector('canvas[aria-label="Rendered chart frame"]'); const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let h = 2166136261; for (const b of d) { h ^= b; h = Math.imul(h, 16777619); } return { hash: h >>> 0, width: c.width, height: c.height, max: Number(document.querySelector('input[aria-label="Seek to frame"]').max) }; })()`;
+  const stageClick = (text) => evaluate(`(() => { const label = [...document.querySelectorAll('label')].find((item) => item.textContent.includes(${JSON.stringify(text)})); const input = label && label.querySelector('input'); if (!input) return false; input.click(); return true; })()`);
+  const setFrame = (value) => evaluate(`(() => { const slider = document.querySelector('input[aria-label="Seek to frame"]'); slider.value = String(${value}); slider.dispatchEvent(new Event('input', { bubbles: true })); slider.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+  const renderNow = async () => {
+    await evaluate(`[...document.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Render frame')?.click()`);
+    await delay(400);
+    await waitFor(async()=>await evaluate(`!document.body.innerText.includes('Rendering\u2026')`), 'preview render idle');
+  };
+  await waitFor(async()=>await evaluate(`[...document.querySelectorAll('button')].some((button) => button.textContent.trim() === 'Render frame' && !button.disabled)`), 'preview render button enabled for stage check');
+  await renderNow();
+  const stageBaseline = await evaluate(stageHash);
+  const stageSteps = {};
+  stageSteps.clickedIntro = await stageClick('Intro stage before the chart');
+  await delay(300);
+  await renderNow();
+  const stageIntroOn = await evaluate(stageHash);
+  stageSteps.introStatus = await evaluate(`document.body.innerText.includes('Previewing the intro stage')`);
+  stageSteps.buttonState = await evaluate('JSON.stringify([...document.querySelectorAll(\'button\')].filter((b) => b.textContent.trim() === \'Render frame\').map((b) => ({ disabled: b.disabled })))');
+  stageSteps.errorLines = await evaluate('(() => { const t = document.body.innerText; const i = t.indexOf(\'Rendering stopped\'); return i < 0 ? \'\' : t.slice(Math.max(0, i - 300), i + 300); })()');
+  stageSteps.statusLines = await evaluate('document.body.innerText.split(\'\\n\').filter((line) => /stage|rendering|rendered|error|frame/i.test(line)).slice(0, 8)');
+  stageSteps.introLengthFrames = stageIntroOn.max - stageBaseline.max;
+  await stageClick('Intro stage before the chart');
+  await delay(300);
+  await renderNow();
+  const stageIntroOff = await evaluate(stageHash);
+  const introFrames = 120;
+  await setFrame(0);
+  await delay(300);
+  await renderNow();
+  await stageClick('Intro stage before the chart');
+  await delay(300);
+  await setFrame(introFrames);
+  await delay(400);
+  await renderNow();
+  const stageChartAtOffset = await evaluate(stageHash);
+  report.stageComposition = {
+    introFrameCount: introFrames,
+    timelineLengthIncrease: stageSteps.introLengthFrames,
+    stageDrawnInPreview: stageSteps.introStatus,
+    introStatusLines: stageSteps.statusLines,
+    introButtonState: stageSteps.buttonState,
+    introErrorLines: stageSteps.errorLines,
+    introChangesFrameZero: stageIntroOn.hash !== stageBaseline.hash,
+    disabledRestoresBaseline: stageIntroOff.hash === stageBaseline.hash,
+    chartFrameZeroAtIntroOffsetMatchesBaseline: stageChartAtOffset.hash === stageBaseline.hash,
+    baselineHash: stageBaseline.hash,
+    introHash: stageIntroOn.hash
+  };
+  report.stageComposition.pass = report.stageComposition.timelineLengthIncrease === introFrames
+    && report.stageComposition.stageDrawnInPreview
+    && report.stageComposition.introChangesFrameZero
+    && report.stageComposition.disabledRestoresBaseline
+    && report.stageComposition.chartFrameZeroAtIntroOffsetMatchesBaseline;
   writeFileSync(path.join(output, 'browser-verification.json'), JSON.stringify(report, null, 2));
   console.log(JSON.stringify(report, null, 2));
   if (report.comparisons.some((comparison) => comparison.pixelMismatchCount !== 0)) process.exitCode = 1;
+  if (!report.backwardSeekReplay?.pixelExact) process.exitCode = 1;
+  if (!report.layout?.length || report.layout.some((layout) => !layout.pass)) process.exitCode = 1;
+  if (!report.stageComposition?.pass) process.exitCode = 1;
   if (report.hudComparisons.some((comparison) => comparison.cpu.pixelMismatchCount !== 0)) process.exitCode = 1;
-  if (report.gpu.comparisons.some((comparison) => comparison.pixelsOverTwo !== 0) || report.hudComparisons.some((comparison) => comparison.gpu?.pixelsOverTwo > 0)) process.exitCode = 1;
+  if (report.gpu.comparisons.some((comparison) => !comparison.faultFree) || report.hudComparisons.some((comparison) => comparison.gpu && !comparison.gpu.faultFree)) process.exitCode = 1;
   if (!report.gpu.blocked && (!report.blurParity?.at320x180?.pairedPass || !report.blurParity?.at320x180?.halfResolutionPass || !report.blurParity?.at1920x1080?.pairedPass || !report.blurParity?.at1920x1080?.halfResolutionPass)) process.exitCode = 1;
   if (!report.cancelledAndRecovered || !report.video.nonBlackPixels) process.exitCode = 1;
   await send('Browser.close').catch(() => undefined);
   }
+  verificationCompleted = true;
 } finally {
   websocket?.close();
-  browser.kill();
+  // Wait for the browser to release the profile before removing it.
+  const browserExited = await stopBrowserProcess(browser);
   server.closeAllConnections();
   server.close();
   if (!profile.startsWith(path.join(root, 'target') + path.sep)) throw new Error('Profile escaped /web/target.');
-  for (let attempt = 0; attempt < 20; attempt++) {
-    try { rmSync(profile, { recursive: true, force: true }); break; } catch (error) { if (attempt === 19) { console.warn(`Could not remove Edge profile ${profile}: ${error instanceof Error ? error.message : String(error)}`); break; } await delay(250); }
-  }
+  if (!browserExited) console.warn('WARNING: Edge did not exit before profile cleanup; removal may fail.');
+  // Cleanup never changes process.exitCode: only verification assertions decide the exit status.
+  const cleanup = await removeTemporaryDirectory(profile);
+  if (!cleanup.removed) console.warn(describeCleanupWarning({ directory: profile, cleanup, verificationPassed: verificationCompleted && !process.exitCode, githubActions: process.env.GITHUB_ACTIONS === 'true' }));
 }

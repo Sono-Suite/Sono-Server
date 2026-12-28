@@ -6,7 +6,13 @@ use crate::{
         ScheduledLoopedEffectStop,
     },
     skin_render_mode::SkinRenderMode,
-    watch_runtime::{FrameReport, WatchRuntime},
+    watch_runtime::{
+        checkpoint::{
+            WatchCheckpointStore, DEFAULT_CHECKPOINT_INTERVAL_FRAMES, DEFAULT_CHECKPOINT_MAX_BYTES,
+            DEFAULT_CHECKPOINT_MAX_ENTRIES,
+        },
+        FrameReport, WatchRuntime,
+    },
 };
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
@@ -15,13 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAX_FRAME_INDEX: u32 = 1_000_000;
 const MAX_DIMENSION: u32 = 4096;
 const MAX_PIXELS: u64 = 16_777_216;
-const WATERMARK_BADGE_PNG: &[u8] = include_bytes!("../../../../assets/watermark-attribution.png");
 const WATERMARK_TEXTURE_ID: u32 = 1_000_001;
-const WATERMARK_FONT_SIZE: f64 = 27.0;
-const WATERMARK_OPACITY: f64 = 0.72;
-const WATERMARK_MARGIN: f64 = 10.0;
-const WATERMARK_COLOR: [u8; 4] = [255, 255, 255, 255];
-const WATERMARK_ROTATION_DEGREES: f64 = 0.0;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -84,24 +84,43 @@ pub struct BrowserRenderer {
     level: Option<LevelData>,
     assets: Option<BrowserAssets>,
     bundled_nse_skin: Option<std::sync::Arc<SkinAssets>>,
-    runtime: Option<WatchRuntime>,
+    runtime: Option<WatchRuntime<'static>>,
     runtime_fps: Option<u32>,
     runtime_aspect_ratio: Option<f64>,
     runtime_last_frame: Option<u32>,
     runtime_last_time: Option<f64>,
+    /// Exact-frame checkpoints for backward seeks. Valid only while
+    /// `runtime_exact_history` holds (see `evaluate_frame_inner`).
+    checkpoints: WatchCheckpointStore,
+    checkpoint_restores: u64,
+    /// True while every Watch step since the runtime was created came from
+    /// exact frame stepping, so each checkpoint equals a fresh replay prefix.
+    runtime_exact_history: bool,
     option_overrides: Vec<(usize, f64)>,
     last_summary: Option<FrameSummary>,
     last_audio_events: Vec<FrameAudioEvents>,
     presentation: Option<crate::browser_presentation::BrowserPresentation>,
     presentation_revision: u64,
+    chart_presentation: crate::chart_presentation::ChartPresentationConfig,
     mv_background: Option<BackgroundAssets>,
     mv_background_revision: u64,
+    mv_enabled: bool,
     mv_follow_runtime_background: bool,
+    has_explicit_background_override: bool,
     diagnostics_enabled: bool,
-    watermark_enabled: bool,
+    watermark: crate::watermark::WatermarkConfig,
     skin_rgba_sha1: Option<String>,
     background_rgba_sha1: Option<String>,
     particle_rgba_sha1: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchCheckpointStats {
+    pub entries: usize,
+    pub bytes: usize,
+    pub restores: u64,
+    /// Frame indices of retained checkpoints, ascending.
+    pub frames: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -184,16 +203,26 @@ impl BrowserRenderer {
             runtime_aspect_ratio: None,
             runtime_last_frame: None,
             runtime_last_time: None,
+            checkpoints: WatchCheckpointStore::new(
+                DEFAULT_CHECKPOINT_INTERVAL_FRAMES,
+                DEFAULT_CHECKPOINT_MAX_ENTRIES,
+                DEFAULT_CHECKPOINT_MAX_BYTES,
+            ),
+            checkpoint_restores: 0,
+            runtime_exact_history: false,
             option_overrides: Vec::new(),
             last_summary: None,
             last_audio_events: Vec::new(),
             presentation: None,
             presentation_revision: 0,
+            chart_presentation: Default::default(),
             mv_background: None,
             mv_background_revision: 0,
+            mv_enabled: false,
             mv_follow_runtime_background: false,
+            has_explicit_background_override: false,
             diagnostics_enabled: false,
-            watermark_enabled: true,
+            watermark: crate::watermark::WatermarkConfig::default(),
             skin_rgba_sha1: None,
             background_rgba_sha1: None,
             particle_rgba_sha1: None,
@@ -239,6 +268,7 @@ impl BrowserRenderer {
             // notes or make the gameplay layer translucent.
             pixel[3] = 255;
         }
+        self.mv_enabled = true;
         self.mv_background = Some(BackgroundAssets {
             width,
             height,
@@ -281,6 +311,7 @@ impl BrowserRenderer {
             self.mv_background.as_ref(),
             Some(bg) if bg.width == width && bg.height == height
         );
+        self.mv_enabled = true;
         self.mv_background = Some(BackgroundAssets {
             width,
             height,
@@ -306,6 +337,16 @@ impl BrowserRenderer {
     pub fn clear_mv_frame(&mut self) {
         self.mv_background = None;
         self.mv_background_revision = self.mv_background_revision.wrapping_add(1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_mv_enabled(&mut self, enabled: bool) {
+        self.mv_enabled = enabled;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_explicit_background_override(&mut self, enabled: bool) {
+        self.has_explicit_background_override = enabled;
     }
 
     pub fn set_mv_follow_runtime_background(&mut self, enabled: bool) -> Result<()> {
@@ -370,23 +411,41 @@ impl BrowserRenderer {
             skin_name_override,
             self.bundled_nse_skin.as_ref(),
         )?;
-        self.skin_rgba_sha1 = self.diagnostics_enabled.then(|| sha1_hex(&assets.skin.rgba));
-        self.background_rgba_sha1 = self.diagnostics_enabled.then(|| {
-            assets
-                .background
-                .as_ref()
-                .map(|background| sha1_hex(&background.rgba))
-        }).flatten();
-        self.particle_rgba_sha1 = self.diagnostics_enabled.then(|| {
-            assets
-                .particles
-                .as_ref()
-                .map(|particles| sha1_hex(&particles.rgba))
-        }).flatten();
+        self.skin_rgba_sha1 = self
+            .diagnostics_enabled
+            .then(|| sha1_hex(&assets.skin.rgba));
+        self.background_rgba_sha1 = self
+            .diagnostics_enabled
+            .then(|| {
+                assets
+                    .background
+                    .as_ref()
+                    .map(|background| sha1_hex(&background.rgba))
+            })
+            .flatten();
+        self.particle_rgba_sha1 = self
+            .diagnostics_enabled
+            .then(|| {
+                assets
+                    .particles
+                    .as_ref()
+                    .map(|particles| sha1_hex(&particles.rgba))
+            })
+            .flatten();
         self.assets = Some(assets);
         self.reset_runtime();
         self.last_summary = None;
         Ok(())
+    }
+
+    /// Diagnostic view of the seek checkpoint store for the current runtime.
+    pub fn checkpoint_stats(&self) -> WatchCheckpointStats {
+        WatchCheckpointStats {
+            entries: self.checkpoints.len(),
+            bytes: self.checkpoints.total_bytes(),
+            restores: self.checkpoint_restores,
+            frames: self.checkpoints.frame_indices(),
+        }
     }
 
     pub fn last_summary(&self) -> Option<&FrameSummary> {
@@ -401,7 +460,35 @@ impl BrowserRenderer {
     }
 
     pub fn set_watermark_enabled(&mut self, enabled: bool) {
-        self.watermark_enabled = enabled;
+        self.watermark.enabled = enabled;
+    }
+
+    pub fn set_watermark_config(
+        &mut self,
+        config: crate::watermark::WatermarkConfig,
+    ) -> Result<()> {
+        config.validate()?;
+        self.watermark = config;
+        Ok(())
+    }
+
+    /// Select one of the four shared watermark modes (`default`, `custom_with_default`,
+    /// `custom_only`, `none`). Only visibility switches change; custom content is kept.
+    pub fn set_watermark_mode(&mut self, mode: &str) -> Result<()> {
+        let mode = crate::watermark::WatermarkMode::parse(mode)
+            .with_context(|| format!("unknown watermark mode {mode:?}"))?;
+        self.watermark.set_mode(mode);
+        Ok(())
+    }
+
+    pub fn set_watermark_config_json(&mut self, json: &str) -> Result<()> {
+        let config: crate::watermark::WatermarkConfig =
+            serde_json::from_str(json).context("parsing watermark config JSON")?;
+        self.set_watermark_config(config)
+    }
+
+    pub fn watermark_config(&self) -> &crate::watermark::WatermarkConfig {
+        &self.watermark
     }
 
     pub fn load_presentation(&mut self, bytes: &[u8]) -> Result<()> {
@@ -412,6 +499,9 @@ impl BrowserRenderer {
         let mut presentation =
             crate::browser_presentation::BrowserPresentation::load(bytes, level)?;
         presentation.prepare(1920, 1080)?;
+        crate::presentation_assets::set_chart_members(
+            crate::browser_chart_stage::chart_members_from_package(bytes)?,
+        );
         self.presentation = Some(presentation);
         self.presentation_revision = self.presentation_revision.wrapping_add(1);
         Ok(())
@@ -435,6 +525,58 @@ impl BrowserRenderer {
             ensure!(!enabled, "load a local presentation package first");
         }
         Ok(())
+    }
+
+    /// Install the chart presentation font. `wasm32` builds need it before any
+    /// stage renders; desktop builds embed the font, so the call is a no-op there.
+    pub fn set_chart_font(&mut self, bytes: Vec<u8>) -> Result<()> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::chart_presentation::typography::install_runtime_font(bytes)
+                .map_err(anyhow::Error::msg)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = bytes;
+            Ok(())
+        }
+    }
+
+    /// Replace the chart intro/results configuration. Defaults are disabled, so
+    /// gameplay output is unchanged until a caller opts in and renders a stage.
+    pub fn set_chart_presentation_json(&mut self, json: &str) -> Result<()> {
+        let config: crate::chart_presentation::ChartPresentationConfig =
+            serde_json::from_str(json).context("parsing chart presentation config JSON")?;
+        config.validate()?;
+        self.chart_presentation = config;
+        Ok(())
+    }
+
+    pub fn chart_presentation(&self) -> &crate::chart_presentation::ChartPresentationConfig {
+        &self.chart_presentation
+    }
+
+    /// Render an intro or results stage frame (RGB24). `base` is the frozen
+    /// gameplay frame the stage is drawn over; `None` draws over black.
+    pub fn render_chart_stage_rgb(
+        &self,
+        stage: &str,
+        width: u32,
+        height: u32,
+        local_seconds: f64,
+        total_seconds: f64,
+        base: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
+        crate::browser_chart_stage::render_stage_rgb(
+            &self.chart_presentation,
+            self.level.as_ref(),
+            crate::browser_chart_stage::ChartStage::parse(stage)?,
+            width,
+            height,
+            local_seconds,
+            total_seconds,
+            base,
+        )
     }
 
     pub fn last_audio_events(&self) -> &[FrameAudioEvents] {
@@ -590,14 +732,35 @@ impl BrowserRenderer {
         let time_non_monotonic = self
             .runtime_last_time
             .is_some_and(|last| time_seconds < last);
-        let must_reset = self.runtime.is_none()
+        let exact_backward = exact_frame_stepping
+            && self
+                .runtime_last_frame
+                .is_some_and(|last| frame_index <= last);
+        let config_changed = self.runtime.is_none()
             || (fps_override.is_some() && self.runtime_fps != fps_override)
-            || self.runtime_aspect_ratio != Some(aspect_ratio)
-            || time_non_monotonic
-            || (exact_frame_stepping
-                && self
-                    .runtime_last_frame
-                    .is_some_and(|last| frame_index <= last));
+            || self.runtime_aspect_ratio != Some(aspect_ratio);
+        let mut must_reset = config_changed || time_non_monotonic || exact_backward;
+        // Backward exact seek: restore the nearest earlier checkpoint from the
+        // same runtime history instead of replaying from frame zero. Replay
+        // from zero remains the fallback whenever no checkpoint applies.
+        let mut restored_from: Option<u32> = None;
+        // For exact stepping, `time_non_monotonic` is implied by the backward
+        // frame index, so it does not block restoration here.
+        if exact_backward && !config_changed && self.runtime_exact_history {
+            if let Some(entry) = self.checkpoints.nearest_before(frame_index) {
+                let runtime = self
+                    .runtime
+                    .as_mut()
+                    .context("Watch runtime is unavailable")?;
+                if runtime.restore_seek_checkpoint(entry.runtime()).is_ok() {
+                    restored_from = Some(entry.frame_index());
+                    self.runtime_last_frame = Some(entry.frame_index());
+                    self.runtime_last_time = Some(entry.time_seconds());
+                    self.checkpoint_restores += 1;
+                    must_reset = false;
+                }
+            }
+        }
         if must_reset {
             let runtime = create_runtime(
                 engine,
@@ -612,7 +775,18 @@ impl BrowserRenderer {
             self.runtime_aspect_ratio = Some(aspect_ratio);
             self.runtime_last_frame = None;
             self.runtime_last_time = None;
+            self.checkpoints.clear();
+            self.runtime_exact_history = exact_frame_stepping;
         }
+        if !exact_frame_stepping {
+            // Time-based stepping changes the replay history that checkpoints
+            // describe, so stop using and capturing them for this runtime.
+            self.runtime_exact_history = false;
+            self.checkpoints.clear();
+        }
+        // The audio report keeps only the target frame whenever the replay
+        // does not start from a clean runtime frame, matching a fresh replay.
+        let target_only_audio = must_reset || restored_from.is_some();
 
         let evaluation = (|| {
             let mut report = None;
@@ -626,7 +800,11 @@ impl BrowserRenderer {
                 for index in first_frame..=frame_index {
                     let step_time = f64::from(index) / f64::from(effective_fps);
                     let frame_report = runtime.frame(step_time)?;
-                    if !must_reset || index == frame_index {
+                    if self.runtime_exact_history && self.checkpoints.should_capture(index) {
+                        let checkpoint = runtime.capture_checkpoint()?;
+                        self.checkpoints.insert(index, step_time, checkpoint);
+                    }
+                    if !target_only_audio || index == frame_index {
                         audio_events.push(FrameAudioEvents {
                             frame_index: index,
                             time_seconds: step_time,
@@ -795,26 +973,51 @@ impl BrowserRenderer {
                     || self.presentation.is_none()
             })
             .collect::<Vec<_>>();
-        let particle_draw_components = self.diagnostics_enabled.then(|| crate::particles::hash_particle_draw_components(&packet.particle_draws));
+        let particle_draw_components = self
+            .diagnostics_enabled
+            .then(|| crate::particles::hash_particle_draw_components(&packet.particle_draws));
         self.last_summary = Some(FrameSummary {
             frame_index,
             time_seconds: packet.time_seconds,
             entities: packet.report.runtime_entity_count,
             active_entities: packet.report.active_entity_count,
             skin_draws: packet.display_list.sprites.len(),
-            draw_sha1: self.diagnostics_enabled.then(|| packet.display_list.draw_sha1()).unwrap_or_default(),
+            draw_sha1: self
+                .diagnostics_enabled
+                .then(|| packet.display_list.draw_sha1())
+                .unwrap_or_default(),
             skin_rgba_sha1: self.skin_rgba_sha1.clone().unwrap_or_default(),
             background_rgba_sha1: self.background_rgba_sha1.clone(),
             runtime_skin_transform: packet.runtime_skin_transform,
             runtime_background_quad: packet.runtime_background_quad,
             particle_instances: particle_instances.len(),
-            particle_instance_sha1: if self.diagnostics_enabled { crate::runtime::hash_particle_instances(&particle_instances) } else { String::new() },
+            particle_instance_sha1: if self.diagnostics_enabled {
+                crate::runtime::hash_particle_instances(&particle_instances)
+            } else {
+                String::new()
+            },
             particle_draws: packet.particle_draws.len(),
-            particle_draw_sha1: if self.diagnostics_enabled { crate::particles::hash_particle_draws(&packet.particle_draws) } else { String::new() },
-            particle_draw_corners_sha1: particle_draw_components.as_ref().map(|hashes| hashes.corners_sha1.clone()).unwrap_or_default(),
-            particle_draw_alpha_sha1: particle_draw_components.as_ref().map(|hashes| hashes.alpha_sha1.clone()).unwrap_or_default(),
-            particle_draw_sprite_color_sha1: particle_draw_components.as_ref().map(|hashes| hashes.sprite_color_sha1.clone()).unwrap_or_default(),
-            particle_draw_order_sha1: particle_draw_components.as_ref().map(|hashes| hashes.order_sha1.clone()).unwrap_or_default(),
+            particle_draw_sha1: if self.diagnostics_enabled {
+                crate::particles::hash_particle_draws(&packet.particle_draws)
+            } else {
+                String::new()
+            },
+            particle_draw_corners_sha1: particle_draw_components
+                .as_ref()
+                .map(|hashes| hashes.corners_sha1.clone())
+                .unwrap_or_default(),
+            particle_draw_alpha_sha1: particle_draw_components
+                .as_ref()
+                .map(|hashes| hashes.alpha_sha1.clone())
+                .unwrap_or_default(),
+            particle_draw_sprite_color_sha1: particle_draw_components
+                .as_ref()
+                .map(|hashes| hashes.sprite_color_sha1.clone())
+                .unwrap_or_default(),
+            particle_draw_order_sha1: particle_draw_components
+                .as_ref()
+                .map(|hashes| hashes.order_sha1.clone())
+                .unwrap_or_default(),
             particle_rgba_sha1: self.particle_rgba_sha1.clone(),
             runtime_particle_transform: packet.runtime_particle_transform,
             audio_effect_events: packet.report.audio_events.len()
@@ -875,6 +1078,7 @@ impl BrowserRenderer {
             &bindings,
             background,
             mode,
+            &self.watermark,
         )?;
         if let Some(particles) = assets.particles.as_ref() {
             DisplayList::composite_particle_sprites(
@@ -898,6 +1102,13 @@ impl BrowserRenderer {
         height: u32,
         rgb: &mut [u8],
     ) -> Result<()> {
+        crate::watermark::render_before_gameplay_ui(
+            rgb,
+            width,
+            height,
+            &self.watermark,
+            packet.time_seconds,
+        )?;
         if let (Some(presentation), Some(state)) = (&self.presentation, &packet.ui_state) {
             crate::render_ui::render_gameplay_ui_validated(
                 rgb,
@@ -907,9 +1118,13 @@ impl BrowserRenderer {
                 state,
             )?;
         }
-        if self.watermark_enabled {
-            render_browser_watermark(rgb, width, height);
-        }
+        crate::watermark::render_after_gameplay_ui(
+            rgb,
+            width,
+            height,
+            &self.watermark,
+            packet.time_seconds,
+        )?;
         Ok(())
     }
 
@@ -935,58 +1150,167 @@ impl BrowserRenderer {
             height,
             background,
         )?;
-        if let (Some(presentation), Some(state)) = (&self.presentation, &packet.ui_state) {
-            if let Some(mut plan) = crate::render_ui::build_gameplay_ui_gpu_plan(
-                width,
-                height,
-                &presentation.config,
-                state,
-            )? {
-                let mut texture_ids = Vec::with_capacity(plan.textures.len());
-                let mut all_mapped = true;
-                for tex in &plan.textures {
-                    let found = presentation
-                        .config
-                        .loaded_assets
-                        .values()
-                        .enumerate()
-                        .find(|(_, bitmap)| {
-                            bitmap.width == tex.width
-                                && bitmap.height == tex.height
-                                && std::sync::Arc::ptr_eq(&bitmap.rgba, &tex.rgba)
-                        })
-                        .map(|(i, _)| 100 + i as u32);
-                    if let Some(id) = found {
-                        texture_ids.push(id);
-                    } else {
-                        all_mapped = false;
-                        break;
-                    }
-                }
-                if all_mapped {
-                    if self.watermark_enabled {
-                        append_browser_watermark(&mut plan, width, height);
-                        let badge = watermark_badge();
-                        for tex in plan.textures.iter().skip(texture_ids.len()) {
-                            if std::sync::Arc::ptr_eq(&badge.rgba, &tex.rgba) {
-                                texture_ids.push(WATERMARK_TEXTURE_ID);
-                            }
+        let mut after_bg_plan = crate::render_ui::UiGpuPlan::new(width, height);
+        crate::watermark::append_after_background_gpu_plan(
+            &mut after_bg_plan,
+            &self.watermark,
+            packet.time_seconds,
+        )?;
+        if !after_bg_plan.is_empty() {
+            let texture_ids = self.map_ui_plan_textures(&after_bg_plan, None)?;
+            frame.after_background_ui = Some(crate::browser_gpu::PreparedGpuUi {
+                texture_ids,
+                plan: after_bg_plan,
+            });
+        }
+
+        let hud_ui = self.build_hud_gpu_ui(packet, width, height)?;
+        if self.watermark.enabled {
+            let (mut plan, mut texture_ids) = match hud_ui {
+                Some(hud) => (hud.plan, hud.texture_ids),
+                None => (crate::render_ui::UiGpuPlan::new(width, height), Vec::new()),
+            };
+            let existing_len = texture_ids.len();
+            // Build BeforeGameplayUi watermark plan if needed (prepended before HUD)
+            let mut before_plan = crate::render_ui::UiGpuPlan::new(width, height);
+            crate::watermark::append_before_gameplay_ui_gpu_plan(
+                &mut before_plan,
+                &self.watermark,
+                packet.time_seconds,
+            )?;
+            let mut final_plan = if before_plan.is_empty() {
+                plan
+            } else {
+                // Combine before_plan commands ahead of HUD commands
+                let before_ids = self.map_ui_plan_textures(&before_plan, None)?;
+                let mut combined = before_plan;
+                let tex_offset = combined.textures.len() as u32;
+                combined.textures.extend(plan.textures.drain(..));
+                for mut cmd in plan.commands.drain(..) {
+                    if let crate::render_ui::UiGpuCommand::Quad(quad) = &mut cmd {
+                        if quad.texture_index != u32::MAX {
+                            quad.texture_index += tex_offset;
+                        }
+                        if quad.mask_index != u32::MAX {
+                            quad.mask_index += tex_offset;
                         }
                     }
-                    frame.ui = Some(crate::browser_gpu::PreparedGpuUi { texture_ids, plan });
+                    combined.commands.push(cmd);
+                }
+                let mut combined_ids = before_ids;
+                combined_ids.extend(texture_ids.drain(..));
+                texture_ids = combined_ids;
+                combined
+            };
+            let prev_len = final_plan.textures.len();
+            crate::watermark::append_after_gameplay_ui_gpu_plan(
+                &mut final_plan,
+                &self.watermark,
+                packet.time_seconds,
+            )?;
+            let _ = existing_len;
+            if final_plan.textures.len() > prev_len {
+                let badge = crate::watermark::attribution_badge_bitmap();
+                for tex in final_plan.textures.iter().skip(prev_len) {
+                    if std::sync::Arc::ptr_eq(&badge.rgba, &tex.rgba) {
+                        texture_ids.push(WATERMARK_TEXTURE_ID);
+                    } else if let Some(id) = self.find_loaded_watermark_texture_id(tex) {
+                        texture_ids.push(id);
+                    }
                 }
             }
-        } else if self.watermark_enabled {
-            let mut plan = crate::render_ui::UiGpuPlan::new(width, height);
-            append_browser_watermark(&mut plan, width, height);
-            if !plan.is_empty() {
+            if !final_plan.is_empty() {
                 frame.ui = Some(crate::browser_gpu::PreparedGpuUi {
-                    texture_ids: vec![WATERMARK_TEXTURE_ID],
-                    plan,
+                    texture_ids,
+                    plan: final_plan,
                 });
             }
+        } else if let Some(hud) = hud_ui {
+            frame.ui = Some(hud);
         }
         Ok(frame)
+    }
+
+    fn build_hud_gpu_ui(
+        &self,
+        packet: &FramePacket,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<crate::browser_gpu::PreparedGpuUi>> {
+        let (Some(presentation), Some(state)) = (&self.presentation, &packet.ui_state) else {
+            return Ok(None);
+        };
+        let Some(plan) = crate::render_ui::build_gameplay_ui_gpu_plan(
+            width,
+            height,
+            &presentation.config,
+            state,
+        )?
+        else {
+            return Ok(None);
+        };
+        let mut texture_ids = Vec::with_capacity(plan.textures.len());
+        for tex in &plan.textures {
+            let found = presentation
+                .config
+                .loaded_assets
+                .values()
+                .enumerate()
+                .find(|(_, bitmap)| {
+                    bitmap.width == tex.width
+                        && bitmap.height == tex.height
+                        && std::sync::Arc::ptr_eq(&bitmap.rgba, &tex.rgba)
+                })
+                .map(|(i, _)| 100 + i as u32);
+            if let Some(id) = found {
+                texture_ids.push(id);
+            } else {
+                return Ok(None);
+            }
+        }
+        Ok(Some(crate::browser_gpu::PreparedGpuUi {
+            texture_ids,
+            plan,
+        }))
+    }
+
+    fn find_loaded_watermark_texture_id(
+        &self,
+        tex: &crate::render_ui::UiGpuTexture,
+    ) -> Option<u32> {
+        let badge = crate::watermark::attribution_badge_bitmap();
+        if std::sync::Arc::ptr_eq(&badge.rgba, &tex.rgba) {
+            return Some(WATERMARK_TEXTURE_ID);
+        }
+        self.watermark
+            .loaded_assets
+            .values()
+            .enumerate()
+            .find(|(_, bitmap)| {
+                bitmap.width == tex.width
+                    && bitmap.height == tex.height
+                    && std::sync::Arc::ptr_eq(&bitmap.rgba, &tex.rgba)
+            })
+            .map(|(i, _)| WATERMARK_TEXTURE_ID + 1 + i as u32)
+    }
+
+    fn map_ui_plan_textures(
+        &self,
+        plan: &crate::render_ui::UiGpuPlan,
+        presentation_ids: Option<&[u32]>,
+    ) -> Result<Vec<u32>> {
+        let mut ids = Vec::with_capacity(plan.textures.len());
+        if let Some(existing) = presentation_ids {
+            ids.extend_from_slice(existing);
+        }
+        for tex in plan.textures.iter().skip(ids.len()) {
+            if let Some(id) = self.find_loaded_watermark_texture_id(tex) {
+                ids.push(id);
+            } else {
+                anyhow::bail!("watermark GPU texture could not be mapped to a texture ID");
+            }
+        }
+        Ok(ids)
     }
 
     pub fn texture_info(&self) -> Result<Vec<crate::TextureInfo>> {
@@ -1029,21 +1353,39 @@ impl BrowserRenderer {
                 }
             }
         }
-        if self.watermark_enabled {
-            let badge = watermark_badge();
+        if self.watermark.enabled {
+            let badge = crate::watermark::attribution_badge_bitmap();
             info.push(crate::TextureInfo {
                 id: WATERMARK_TEXTURE_ID,
                 width: badge.width,
                 height: badge.height,
                 revision: 0,
             });
+            for (i, bitmap) in self.watermark.loaded_assets.values().enumerate() {
+                info.push(crate::TextureInfo {
+                    id: WATERMARK_TEXTURE_ID + 1 + i as u32,
+                    width: bitmap.width,
+                    height: bitmap.height,
+                    revision: 0,
+                });
+            }
         }
         Ok(info)
     }
 
     pub fn texture_bytes(&self, id: u32) -> Result<&[u8]> {
         if id == WATERMARK_TEXTURE_ID {
-            return Ok(watermark_badge().rgba.as_slice());
+            return Ok(crate::watermark::attribution_badge_bitmap().rgba.as_slice());
+        }
+        if id > WATERMARK_TEXTURE_ID {
+            let idx = (id - WATERMARK_TEXTURE_ID - 1) as usize;
+            return self
+                .watermark
+                .loaded_assets
+                .values()
+                .nth(idx)
+                .map(|b| b.rgba.as_slice())
+                .context("unknown watermark texture ID");
         }
         let assets = self.assets.as_ref().context("load resources first")?;
         match id {
@@ -1088,6 +1430,8 @@ impl BrowserRenderer {
         self.runtime_aspect_ratio = None;
         self.runtime_last_frame = None;
         self.runtime_last_time = None;
+        self.checkpoints.clear();
+        self.runtime_exact_history = false;
         self.last_audio_events.clear();
     }
 
@@ -1115,6 +1459,9 @@ impl BrowserRenderer {
                 mv_quad
             };
             Ok(Some((mv, quad)))
+        } else if self.mv_enabled && !self.has_explicit_background_override {
+            // Default to pure black when MV is enabled without a decoded frame or explicit override.
+            Ok(None)
         } else {
             Ok(assets
                 .background
@@ -1136,8 +1483,8 @@ fn create_runtime(
     aspect_ratio: f64,
     option_overrides: &[(usize, f64)],
     diagnostics_enabled: bool,
-) -> Result<WatchRuntime> {
-    let mut runtime = WatchRuntime::new(&engine.watch, level)?;
+) -> Result<WatchRuntime<'static>> {
+    let mut runtime = WatchRuntime::new_owned(engine.watch.clone(), level)?;
     runtime.set_parallel_updates(false, None)?;
     runtime.set_vm_accounting(diagnostics_enabled);
     runtime.set_screen_aspect_ratio(aspect_ratio)?;
@@ -1149,6 +1496,7 @@ fn create_runtime(
         runtime.bind_engine_option_overrides(&engine.configuration, option_overrides)?;
     }
     runtime.bind_engine_ui_configuration(&engine.configuration)?;
+    runtime.hide_engine_drawn_ui();
 
     let skin_names = assets.skin.sprites.keys().cloned().collect::<BTreeSet<_>>();
     runtime.bind_skin_sprite_names(&skin_names)?;
@@ -1180,17 +1528,29 @@ fn render_cpu(
     bindings: &BTreeMap<u32, String>,
     background: Option<(&BackgroundAssets, [[f64; 2]; 4])>,
     mode: SkinRenderMode,
+    watermark: &crate::watermark::WatermarkConfig,
 ) -> Result<Vec<u8>> {
-    packet.display_list.render_skin_rgb_with_mode(
-        width,
-        height,
-        aspect_ratio,
-        skin,
-        bindings,
-        &packet.runtime_skin_transform,
-        background,
-        mode,
-    )
+    packet
+        .display_list
+        .render_skin_rgb_with_mode_and_after_background(
+            width,
+            height,
+            aspect_ratio,
+            skin,
+            bindings,
+            &packet.runtime_skin_transform,
+            background,
+            mode,
+            Some(|buf: &mut [u8]| {
+                crate::watermark::render_after_background(
+                    buf,
+                    width,
+                    height,
+                    watermark,
+                    packet.time_seconds,
+                )
+            }),
+        )
 }
 
 fn skin_bindings(skin_config: &serde_json::Value) -> Result<BTreeMap<u32, String>> {
@@ -1294,80 +1654,13 @@ fn unsupported_features() -> Vec<UnsupportedFeature> {
     ]
 }
 
-fn watermark_badge() -> &'static crate::render_ui::UiBitmap {
-    static BADGE: std::sync::OnceLock<crate::render_ui::UiBitmap> = std::sync::OnceLock::new();
-    BADGE.get_or_init(|| {
-        let decoded = image::load_from_memory_with_format(
-            WATERMARK_BADGE_PNG,
-            image::ImageFormat::Png,
-        )
-        .expect("embedded watermark attribution PNG must decode")
-        .into_rgba8();
-        let (width, height) = decoded.dimensions();
-        crate::render_ui::UiBitmap {
-            width,
-            height,
-            rgba: std::sync::Arc::new(decoded.into_raw()),
-        }
-    })
-}
-
-fn browser_watermark_layout(
-    width: u32,
-    height: u32,
-    badge: &crate::render_ui::UiBitmap,
-) -> ([f64; 2], [f64; 2]) {
-    let [w, h] = [f64::from(width), f64::from(height)];
-    let margin = WATERMARK_MARGIN.min(w * 0.25).min(h * 0.25);
-    let aspect = f64::from(badge.width) / f64::from(badge.height).max(1.0);
-    let target_h = WATERMARK_FONT_SIZE;
-    let target_w = target_h * aspect;
-    let scale = 1.0_f64
-        .min((w - margin * 2.0).max(0.1) / target_w.max(0.1))
-        .min((h - margin * 2.0).max(0.1) / target_h.max(0.1));
-    let size = [target_w * scale, target_h * scale];
-    let center = [margin + size[0] * 0.5, h - margin - size[1] * 0.5];
-    (center, size)
-}
-
-fn render_browser_watermark(rgb: &mut [u8], width: u32, height: u32) {
-    let badge = watermark_badge();
-    let (center, size) = browser_watermark_layout(width, height, badge);
-    crate::render_ui::render_watermark_image(
-        rgb,
-        width,
-        height,
-        badge,
-        [0, 0, badge.width, badge.height],
-        WATERMARK_COLOR,
-        center,
-        size,
-        WATERMARK_ROTATION_DEGREES,
-        WATERMARK_OPACITY,
-    );
-}
-
-fn append_browser_watermark(plan: &mut crate::render_ui::UiGpuPlan, width: u32, height: u32) {
-    let badge = watermark_badge();
-    let (center, size) = browser_watermark_layout(width, height, badge);
-    plan.append_watermark_image(
-        badge,
-        [0, 0, badge.width, badge.height],
-        WATERMARK_COLOR,
-        center,
-        size,
-        WATERMARK_ROTATION_DEGREES,
-        WATERMARK_OPACITY,
-    );
-}
-
 #[cfg(test)]
 mod mv_browser_tests {
     use super::BrowserRenderer;
 
     #[test]
     fn watermark_renders_by_default_and_can_be_disabled() {
-        let badge = super::watermark_badge();
+        let badge = crate::watermark::attribution_badge_bitmap();
         assert_eq!((badge.width, badge.height), (1434, 98));
 
         let width = 640u32;
@@ -1386,7 +1679,7 @@ mod mv_browser_tests {
         };
 
         let mut renderer = BrowserRenderer::new();
-        assert!(renderer.watermark_enabled);
+        assert!(renderer.watermark.enabled);
 
         let mut with_watermark = vec![0u8; (width * height * 3) as usize];
         renderer
@@ -1406,6 +1699,97 @@ mod mv_browser_tests {
             without_watermark.iter().all(|&v| v == 0),
             "expected watermark badge to be suppressed when disabled"
         );
+    }
+
+    #[test]
+    fn watermark_renders_when_hud_mapping_is_incomplete() {
+        // Regression test: previously prepare_gpu dropped the watermark whenever
+        // HUD texture mapping returned all_mapped == false.
+        let mut renderer = BrowserRenderer::new();
+        renderer.engine = Some(crate::formats::EnginePackage {
+            root: std::path::PathBuf::new(),
+            metadata: serde_json::from_value(serde_json::json!({})).unwrap(),
+            configuration: serde_json::json!({}),
+            play: None,
+            watch: serde_json::from_value(serde_json::json!({
+                "skin": { "sprites": [] },
+                "effect": { "clips": [] },
+                "particle": { "effects": [] },
+                "archetypes": [],
+                "buckets": [],
+                "nodes": []
+            }))
+            .unwrap(),
+            rom: Vec::new(),
+        });
+        renderer.assets = Some(crate::browser_formats::BrowserAssets {
+            skin: std::sync::Arc::new(crate::formats::SkinAssets {
+                width: 1,
+                height: 1,
+                rgba: vec![0, 0, 0, 255],
+                sprites: Default::default(),
+                interpolation: false,
+            }),
+            background: None,
+            effects: None,
+            particles: None,
+        });
+        // Even with custom watermark disabled/enabled and a presentation HUD
+        // whose textures cannot be mapped (all_mapped == false), prepare_gpu
+        // must still emit the attribution watermark.
+        let mut custom = crate::watermark::WatermarkConfig::default();
+        custom.enabled = true;
+        custom.moving.enabled = true;
+        custom.moving.layer = crate::watermark::WatermarkLayer::AfterBackground;
+        custom.moving.content = crate::watermark::WatermarkContent::Text {
+            text: "CUSTOM-BG".into(),
+        };
+        custom.moving.movement = crate::watermark::WatermarkMovement::Static;
+        renderer.set_watermark_config(custom).unwrap();
+
+        let packet = super::FramePacket {
+            frame_index: 0,
+            time_seconds: 1.0,
+            display_list: crate::runtime::DisplayList::default(),
+            particle_draws: Vec::new(),
+            layers: Vec::new(),
+            runtime_skin_transform: [0.0; 16],
+            runtime_particle_transform: [0.0; 16],
+            runtime_background_quad: [0.0; 8],
+            report: crate::watch_runtime::FrameReport::default(),
+            ui_state: Some(crate::render_ui::UiFrameState::default()),
+        };
+
+        // 1. Verify attribution ON + custom ON (AfterBackground) emits both layers.
+        let gpu_frame = renderer.prepare_gpu(&packet, 640, 360).unwrap();
+        assert!(
+            gpu_frame.after_background_ui.is_some(),
+            "AfterBackground custom watermark must be emitted"
+        );
+        let ui = gpu_frame
+            .ui
+            .expect("attribution watermark must be present regardless of HUD state");
+        assert!(!ui.plan.is_empty());
+        assert!(ui.texture_ids.contains(&super::WATERMARK_TEXTURE_ID));
+
+        // 2. Verify disabling master switch suppresses ALL watermarks while
+        // preserving custom watermark settings.
+        renderer.set_watermark_enabled(false);
+        assert!(renderer.watermark_config().moving.enabled);
+        let gpu_off = renderer.prepare_gpu(&packet, 640, 360).unwrap();
+        assert!(gpu_off.after_background_ui.is_none());
+        assert!(gpu_off.ui.is_none());
+        let mut rgb_off = vec![0u8; 640 * 360 * 3];
+        renderer
+            .composite_presentation(&packet, 640, 360, &mut rgb_off)
+            .unwrap();
+        assert!(rgb_off.iter().all(|&v| v == 0));
+
+        // 3. Re-enabling master switch restores both attribution & preserved custom mark.
+        renderer.set_watermark_enabled(true);
+        let gpu_re = renderer.prepare_gpu(&packet, 640, 360).unwrap();
+        assert!(gpu_re.after_background_ui.is_some());
+        assert!(gpu_re.ui.is_some());
     }
 
     #[test]
@@ -1467,7 +1851,10 @@ mod mv_browser_tests {
         assert_eq!(renderer.mv_background_revision, rev_after_first + 1);
 
         let info = renderer.texture_info().unwrap();
-        let mv_info = info.iter().find(|t| t.id == 1).expect("texture id 1 present");
+        let mv_info = info
+            .iter()
+            .find(|t| t.id == 1)
+            .expect("texture id 1 present");
         assert_eq!(mv_info.width, 1920);
         assert_eq!(mv_info.height, 1080);
         assert_eq!(mv_info.revision, rev_after_first + 1);
@@ -1494,5 +1881,69 @@ mod mv_browser_tests {
         assert_eq!((bg.width, bg.height), (1920, 1080));
         assert!(bg.rgba.is_empty());
         assert!(quad.iter().flat_map(|p| p.iter()).all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn mv_enabled_defaults_to_black_when_no_frame_and_no_override() {
+        let mut renderer = BrowserRenderer::new();
+        renderer.assets = Some(crate::browser_formats::BrowserAssets {
+            skin: std::sync::Arc::new(crate::formats::SkinAssets {
+                width: 1,
+                height: 1,
+                rgba: vec![0, 0, 0, 255],
+                sprites: Default::default(),
+                interpolation: false,
+            }),
+            background: Some(crate::formats::BackgroundAssets {
+                width: 1,
+                height: 1,
+                rgba: vec![10, 20, 30, 255],
+                data: crate::formats::BackgroundData {
+                    aspect_ratio: None,
+                    fit: "contain".into(),
+                    color: "#000".into(),
+                    scale_x: None,
+                    scale_y: None,
+                },
+                configuration: crate::formats::BackgroundConfiguration {
+                    blur: 0.0,
+                    mask: "#0000".into(),
+                },
+            }),
+            effects: None,
+            particles: None,
+        });
+        let packet = super::FramePacket {
+            frame_index: 0,
+            time_seconds: 0.0,
+            display_list: crate::runtime::DisplayList::default(),
+            particle_draws: Vec::new(),
+            layers: Vec::new(),
+            runtime_skin_transform: [0.0; 16],
+            runtime_particle_transform: [0.0; 16],
+            runtime_background_quad: [0.0; 8],
+            report: crate::watch_runtime::FrameReport::default(),
+            ui_state: None,
+        };
+
+        // MV disabled keeps SCP background.
+        assert!(renderer
+            .background_for_packet(&packet, 1920, 1080)
+            .unwrap()
+            .is_some());
+
+        // MV enabled without decoded frame or explicit override defaults to black (None).
+        renderer.set_mv_enabled(true);
+        assert!(renderer
+            .background_for_packet(&packet, 1920, 1080)
+            .unwrap()
+            .is_none());
+
+        // Explicit background override stays intact even when MV is enabled.
+        renderer.set_explicit_background_override(true);
+        assert!(renderer
+            .background_for_packet(&packet, 1920, 1080)
+            .unwrap()
+            .is_some());
     }
 }

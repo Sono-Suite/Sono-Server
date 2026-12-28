@@ -19,11 +19,9 @@ Inspect import and generation scripts before changing a mirrored file.
 `resources/default-ui.json` is copied from `ui-profiles/default.json` at the same
 commit. `src/browser_gpu.rs` adapts draw preparation from `src/gpu_render.rs`,
 and `web/src/lib/renderer/sprites.wgsl` vendors its shader. Current Sono-Renderer
-project-owned software uses The Unlicense in the repository
-root `LICENSE`; shader extraction does not run during application builds.
-
-The historical upstream commit referenced above was licensed under MIT, and its
-license text is retained in [`LICENSE-MIT`](LICENSE-MIT).
+project-owned software uses `AGPL-3.0-or-later` in the repository root
+`LICENSE` (with organization-only additional permissions in
+`LICENSE-EXCEPTIONS.md`); shader extraction does not run during application builds.
 
 The browser crate compiles the shared Watch evaluator directly from the
 repository-root `src/runtime.rs`; it is not a copied file under `src/upstream/`.
@@ -78,10 +76,3 @@ browser additionally supports a direct scaled Runtime Update clock by inverting
 the existing runtime time-map when all scales are positive. Unknown clocks and
 dynamic entity/audio creation remain indeterminate; explicit manual ranges are
 required. Discovery creates a fresh runtime and does not modify playback state.
-## Current distribution disposition
-
-Mirrored project-owned source follows the root `LICENSE`. The current scoring
-replacement's release-distribution disposition is recorded in the root
-`ASSET_LICENSES.md` and reflects maintainer acceptance; it does not relicense
-historical upstream source or the separately licensed test fixture. This
-document describes source-sharing provenance only.

@@ -1,26 +1,42 @@
+import type { ExportStageRecord } from './export-stage-record';
+
 export const MIN_PLAYBACK_SPEED = 1 / 128;
 export const MAX_PLAYBACK_SPEED = 128;
 export const DEFAULT_PLAYBACK_SPEED = 1;
 export const PLAYBACK_SPEED_PRESETS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2] as const;
 export type AudioSpeedMode = 'preserve-pitch' | 'pitch-shift' | 'mute';
+export type HudRenderMode = 'faithful' | 'fast';
+
+export type HardwareAccelerationPreference = 'no-preference' | 'prefer-hardware' | 'prefer-software';
+/** Browser exports prefer hardware encoders by default; the probe still falls back to 'no-preference' when unsupported. */
+export const DEFAULT_HARDWARE_ACCELERATION: HardwareAccelerationPreference = 'prefer-hardware';
+const HARDWARE_ACCELERATION_VALUES: readonly string[] = ['no-preference', 'prefer-hardware', 'prefer-software'];
+/** Returns a stored/explicit preference when valid, otherwise the default. Explicit 'no-preference' and 'prefer-software' are preserved. */
+export function resolveHardwareAccelerationPreference(value: unknown): HardwareAccelerationPreference {
+  return typeof value === 'string' && HARDWARE_ACCELERATION_VALUES.includes(value) ? (value as HardwareAccelerationPreference) : DEFAULT_HARDWARE_ACCELERATION;
+}
 
 export type ExportSettings = {
   container: 'mp4' | 'webm'; videoCodec: 'avc' | 'vp9' | 'vp8';
   pipeline: 'direct' | 'ffmpeg-remux' | 'ffmpeg-software' | 'ffmpeg-audio';
   width: number; height: number; fps: number; bitrate: number; audioBitrate: number;
-  hardwareAcceleration: 'no-preference' | 'prefer-hardware' | 'prefer-software';
-  audio: boolean; hud: boolean; watermark?: boolean; animateScore: boolean; presentationDuration: number;
+  hardwareAcceleration: HardwareAccelerationPreference;
+  audio: boolean; hud: boolean; hudRenderMode?: HudRenderMode; watermark?: boolean; animateScore: boolean; presentationDuration: number;
   start: number; end: number; entireChart: boolean; leadIn: number; tail: number;
   playbackSpeed?: number;
   audioSpeedMode?: AudioSpeedMode;
   mvEnabled: boolean; mvBrightness: number; mvFollowRuntimeBackground: boolean;
+  /** Composites the decoded replay touch track from `ExportFiles.replayTouches` into exported frames. Absent/false leaves output unchanged. */
+  replayTouchOverlay?: boolean;
+  /** JSON of the chart intro/results config forwarded to the renderer. Absent leaves the renderer default (disabled) in place. */
+  chartPresentationJson?: string;
   ffmpegInputLimitMiB?: number;
   renderPrefetch?: boolean;
   compiledFastPath?: boolean;
   bgmVolume: number; sfxVolume: number; crf: number;
   backend: 'auto' | 'cpu' | 'webgpu'; options: Array<[number, number]>;
 };
-export type ExportFiles = { engine: File; level: File; resources: File; skinName?: string; nextSekaiSkin?: File | null; nextSekaiDefaults?: File | null; presentation?: File | null; bgm?: File | null; mv?: File | null; mvUrl?: string };
+export type ExportFiles = { engine: File; level: File; resources: File; skinName?: string; nextSekaiSkin?: File | null; nextSekaiDefaults?: File | null; presentation?: File | null; bgm?: File | null; mv?: File | null; mvUrl?: string; replayTouches?: File | null };
 export type ExportPhase = 'preparation' | 'rendering' | 'encoder-flush' | 'video-encoding' | 'audio-encoding' | 'muxing' | 'finalization' | 'file-delivery' | 'completed' | 'failed' | 'cancelled';
 export type FFmpegInitializationEvent = { stage: string; elapsedMs: number; url?: string; workerUrl?: string; status?: number; contentType?: string; error?: string; detail?: string };
 export type ExportDiagnostics = {
@@ -63,6 +79,8 @@ export type ExportTelemetry = {
 export type ExportResult = {
   blob: Blob; frames: number; duration: number; codec: string; audio: boolean;
   extension: 'mp4' | 'webm'; warnings: string[]; telemetry: ExportTelemetry;
+  /** Per-stage timings and environment facts for this export (instrumentation only). */
+  stageRecord?: ExportStageRecord;
   range: { start: number; end: number; leadIn: number; policy: string };
   ffmpeg?: { encoders: string; version: string; elapsedMs: number; videoColorSpace?: VideoColorSpaceInit; arguments?: string[]; processingLog?: string; videoCopied?: boolean };
   deliveryMs?: number;

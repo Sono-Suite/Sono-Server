@@ -1,4 +1,15 @@
 import type { RenderPath } from './webgpu-lifecycle';
+import { PRESENTATION_FONT_URL } from './chart-presentation';
+import type { RendererBackendAdapter } from './api-contract';
+import { createBrowserRendererAdapter, type BrowserAdapterOptions } from './browser-adapter';
+import {
+  createReplayTouchOverlay,
+  decodeReplayTouchesFile,
+  defaultReplayTouchOverlayConfig,
+  type ReplayTouchOverlayConfig,
+  type ReplayTouchOverlayHandle,
+  type ReplayTouchTrack
+} from './replay-touch';
 
 export type RendererSummary = {
   frame_index: number;
@@ -125,13 +136,18 @@ type PendingRequest = {
 
 /** Owns the worker that runs the renderer and its synchronous WASM calls. */
 export class RendererWorkerClient {
+  private chartFontSent = false;
   private readonly worker: Worker;
   private nextId = 1;
   private readonly pending = new Map<number, PendingRequest>();
+  /** Set once the worker reports a fatal error; the worker is then terminated and never reused. */
+  private failure: Error | null = null;
   readonly ready: Promise<void>;
   onProgress?: (progress: { frameIndex: number; target: number }) => void;
   backend: 'auto' | 'cpu' | 'webgpu' = 'auto';
   diagnostics = false;
+  private replayTouchOverlay: ReplayTouchOverlayHandle | null = null;
+  private replayTouchConfig: ReplayTouchOverlayConfig = defaultReplayTouchOverlayConfig();
 
   constructor(basePath: string) {
     this.worker = new Worker(new URL('./renderer.worker.ts', import.meta.url), { type: 'module' });
@@ -144,9 +160,7 @@ export class RendererWorkerClient {
       else request.reject(new Error(event.data.error ?? 'Renderer worker failed'));
     };
     this.worker.onerror = (event) => {
-      const error = new Error(event.message || 'Renderer worker failed to start');
-      for (const request of this.pending.values()) request.reject(error);
-      this.pending.clear();
+      this.fail(new Error(event.message || 'Renderer worker failed to start'));
     };
     this.ready = this.send('initialize', { basePath }).then(() => undefined);
   }
@@ -169,7 +183,40 @@ export class RendererWorkerClient {
 
   async renderFrame(frameIndex: number, fps: number, width: number, height: number): Promise<RenderedPixels> {
     await this.ready;
-    return this.send('render_frame', { frameIndex, fps, width, height, backend: this.backend, diagnostics: this.diagnostics }) as Promise<RenderedPixels>;
+    // The replay touch overlay composites onto RGB frames only, so it forces the CPU raster path.
+    const overlayActive = this.replayTouchOverlay !== null && this.replayTouchConfig.enabled;
+    const result = (await this.send('render_frame', { frameIndex, fps, width, height, backend: overlayActive ? 'cpu' : this.backend, diagnostics: this.diagnostics })) as RenderedPixels;
+    if (this.replayTouchOverlay && this.replayTouchConfig.enabled && result.rgb) {
+      const rgb = new Uint8Array(result.rgb);
+      const timeSeconds = frameIndex / Math.max(1, fps);
+      this.replayTouchOverlay.applyToRgb24(rgb, result.width, result.height, timeSeconds);
+      result.rgb = rgb.buffer;
+    }
+    return result;
+  }
+
+  /** Attach or clear the authentic Sonolus 1.1.5 replay touch track for preview & export compositing. */
+  setReplayTouchTrack(track: ReplayTouchTrack | null): void {
+    this.replayTouchOverlay = track ? createReplayTouchOverlay(track, this.replayTouchConfig) : null;
+  }
+
+  /**
+   * Decode a user-selected Sonolus replay `.json.gz` File into a touch track using the
+   * same 64 MiB compressed/decompressed limits as native loading. Does not attach the
+   * track; callers pass the result to `setReplayTouchTrack`.
+   */
+  loadReplayTouchFile(file: File): Promise<ReplayTouchTrack> {
+    return decodeReplayTouchesFile(file);
+  }
+
+  /** Update replay touch overlay settings (strict no-op when `config.enabled` is `false`). */
+  setReplayTouchConfig(config: ReplayTouchOverlayConfig): void {
+    this.replayTouchConfig = { ...config };
+    this.replayTouchOverlay?.setConfig(this.replayTouchConfig);
+  }
+
+  getReplayTouchConfig(): ReplayTouchOverlayConfig {
+    return { ...this.replayTouchConfig };
   }
 
   async attachPreviewCanvas(canvas: OffscreenCanvas): Promise<{ attached: boolean; reason?: string }> {
@@ -179,6 +226,10 @@ export class RendererWorkerClient {
 
   async presentPreviewFrame(frameIndex: number, fps: number, width: number, height: number): Promise<PreviewFrameResult> {
     await this.ready;
+    // Direct WebGPU presentation cannot carry the RGB-only replay touch overlay; callers fall back to renderFrame.
+    if (this.replayTouchOverlay !== null && this.replayTouchConfig.enabled) {
+      return { presented: false, fallback: true, reason: 'Replay touch overlay is drawn on the CPU RGB path.' };
+    }
     return this.send('present_preview', { frameIndex, fps, width, height, backend: this.backend, diagnostics: this.diagnostics }) as Promise<PreviewFrameResult>;
   }
 
@@ -199,14 +250,48 @@ export class RendererWorkerClient {
     await this.send('set_mv_options', { enabled, brightnessPercent, followRuntimeBackground, mediaOffsetSeconds });
   }
 
-  async setPresentationOptions(enabled: boolean, animate: boolean, duration: number): Promise<void> {
+  async setPresentationOptions(enabled: boolean, animate: boolean, duration: number, fastHud = false): Promise<void> {
     await this.ready;
-    await this.send('set_presentation_options', { enabled, animate, duration });
+    await this.send('set_presentation_options', { enabled, animate, duration, fastHud });
+  }
+
+  /** Renders an intro or results stage frame (RGB24). `base` is the frozen frame the stage draws over; omit for black. */
+  async renderChartStage(stage: 'intro' | 'results', width: number, height: number, localSeconds: number, totalSeconds: number, base?: Uint8Array): Promise<Uint8Array> {
+    await this.ready;
+    const bytes = base ? base.slice().buffer : undefined;
+    const buffer = await this.send('render_chart_stage', { stage, width, height, localSeconds, totalSeconds, bytes }, bytes ? [bytes] : []) as ArrayBuffer;
+    return new Uint8Array(buffer);
+  }
+
+  /** Forwards the intro/results chart presentation config as JSON. Gameplay output is unchanged; stages render only on request. */
+  async setChartPresentationJson(json: string): Promise<void> {
+    await this.ready;
+    if (!this.chartFontSent) {
+      // Native builds embed the font; wasm32 builds need it before any intro or results stage renders.
+      const response = await fetch(PRESENTATION_FONT_URL);
+      if (!response.ok) throw new Error('Chart presentation font could not be loaded: HTTP ' + response.status);
+      const bytes = await response.arrayBuffer();
+      await this.send('set_chart_font', { bytes }, [bytes]).then(() => undefined);
+      this.chartFontSent = true;
+    }
+    await this.send('set_chart_presentation_json', { json });
   }
 
   async setWatermarkEnabled(enabled: boolean): Promise<void> {
     await this.ready;
     await this.send('set_watermark_enabled', { enabled });
+  }
+
+  /** True when the loaded renderer WASM exposes `set_watermark_config_json` (older bundles do not). */
+  async watermarkConfigSupported(): Promise<boolean> {
+    await this.ready;
+    return (await this.send('watermark_config_support', {})) === true;
+  }
+
+  /** Replace the attribution/moving watermark configuration with a `WatermarkConfig` JSON document. */
+  async setWatermarkConfigJson(json: string): Promise<void> {
+    await this.ready;
+    await this.send('set_watermark_config', { json });
   }
 
   async evaluateFrame(frameIndex: number, fps: number, width: number, height: number): Promise<FrameAudioEvents[]> {
@@ -261,6 +346,11 @@ export class RendererWorkerClient {
     await this.send('reset', {});
   }
 
+  /** Expose this worker client through the standardized `RendererBackendAdapter` contract. */
+  asAdapter(options?: BrowserAdapterOptions): RendererBackendAdapter {
+    return createBrowserRendererAdapter(this, options);
+  }
+
   dispose(): void {
     this.worker.terminate();
     const error = new Error('Renderer worker was closed');
@@ -274,7 +364,16 @@ export class RendererWorkerClient {
     return this.send(type, { bytes, ...extraPayload }, [bytes]).then(() => undefined);
   }
 
+  /** Reject everything in flight and make later requests fail fast instead of waiting on a dead worker. */
+  private fail(error: Error): void {
+    this.failure ??= error;
+    this.worker.terminate();
+    for (const request of this.pending.values()) request.reject(error);
+    this.pending.clear();
+  }
+
   private send(type: string, payload: Record<string, unknown>, transfer: Transferable[] = []): Promise<unknown> {
+    if (this.failure) return Promise.reject(this.failure);
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });

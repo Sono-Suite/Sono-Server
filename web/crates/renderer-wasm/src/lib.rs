@@ -56,6 +56,11 @@ impl RendererSession {
         self.renderer.set_watermark_enabled(enabled);
     }
 
+    /// Select `default`, `custom_with_default`, `custom_only`, or `none`.
+    pub fn set_watermark_mode(&mut self, mode: &str) -> Result<(), JsValue> {
+        self.renderer.set_watermark_mode(mode).map_err(js_error)
+    }
+
     pub fn load_resources_with_skin_name(
         &mut self,
         bytes: &[u8],
@@ -109,6 +114,47 @@ impl RendererSession {
             .map_err(js_error)
     }
 
+    /// Install the Noto Sans JP font used by chart intro/results text (wasm builds only).
+    pub fn set_chart_font(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
+        self.renderer
+            .set_chart_font(bytes.to_vec())
+            .map_err(js_error)
+    }
+
+    pub fn set_chart_presentation_json(&mut self, json: &str) -> Result<(), JsValue> {
+        self.renderer
+            .set_chart_presentation_json(json)
+            .map_err(js_error)
+    }
+
+    /// Render an intro or results stage frame; `stage` is `intro` or `results`.
+    pub fn render_chart_stage_rgb(
+        &self,
+        stage: &str,
+        width: u32,
+        height: u32,
+        local_seconds: f64,
+        total_seconds: f64,
+        base: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, JsValue> {
+        self.renderer
+            .render_chart_stage_rgb(
+                stage,
+                width,
+                height,
+                local_seconds,
+                total_seconds,
+                base.as_deref(),
+            )
+            .map_err(js_error)
+    }
+
+    pub fn set_watermark_config_json(&mut self, json: &str) -> Result<(), JsValue> {
+        self.renderer
+            .set_watermark_config_json(json)
+            .map_err(js_error)
+    }
+
     pub fn presentation_state_json(&self) -> Result<String, JsValue> {
         let state = self.last_packet.as_ref().and_then(|p| p.ui_state.as_ref());
         serde_json::to_string(&state.map(|s| serde_json::json!({ "gameplay": s.gameplay, "time": s.time, "progress": s.progress, "scoring_status": s.scoring_status, "diagnostics": s.scoring_details }))).map_err(js_error)
@@ -144,20 +190,25 @@ impl RendererSession {
         let packet = self.last_packet.as_ref().ok_or_else(|| JsValue::from_str("evaluate a frame first"))?;
         let frame = self.renderer.prepare_gpu(packet, self.width, self.height).map_err(js_error)?;
         self.gpu_instance_data.clear();
-        let mut batches: Vec<[u32; 3]> = Vec::new();
+        let mut batches: Vec<[u32; 4]> = Vec::new();
         for (index, draw) in frame.draws.iter().enumerate() {
             if draw.params.len() != 36 { return Err(JsValue::from_str("prepared GPU draw has invalid stride")); }
             self.gpu_instance_data.extend_from_slice(&draw.params);
-            if let Some(last) = batches.last_mut().filter(|batch| batch[0] == draw.texture) {
+            if let Some(last) = batches
+                .last_mut()
+                .filter(|batch| batch[0] == draw.texture && batch[3] == draw.blend_mode)
+            {
                 last[2] += 1;
             } else {
-                batches.push([draw.texture, index as u32, 1]);
+                batches.push([draw.texture, index as u32, 1, draw.blend_mode]);
             }
         }
         serde_json::to_string(&serde_json::json!({
             "width": frame.width,
             "height": frame.height,
             "base": frame.base,
+            "after_background_ui": frame.after_background_ui,
+            "after_background_end_draw": frame.after_background_end_draw,
             "ui": frame.ui,
             "batches": batches,
         })).map_err(js_error)
