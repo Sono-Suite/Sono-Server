@@ -22,6 +22,8 @@ const MAX_FRAME_INDEX: u32 = 1_000_000;
 const MAX_DIMENSION: u32 = 4096;
 const MAX_PIXELS: u64 = 16_777_216;
 const WATERMARK_TEXTURE_ID: u32 = 1_000_001;
+/// AUTO-PLAY badge texture (NF-06); below the watermark range so ids never collide.
+const AUTO_PLAY_BADGE_TEXTURE_ID: u32 = 1_000_000;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -84,6 +86,8 @@ pub struct BrowserRenderer {
     level: Option<LevelData>,
     assets: Option<BrowserAssets>,
     bundled_nse_skin: Option<std::sync::Arc<SkinAssets>>,
+    /// The Next SEKAI defaults archive, kept so a category can be loaded from it by choice.
+    bundled_defaults: Option<Vec<u8>>,
     runtime: Option<WatchRuntime<'static>>,
     runtime_fps: Option<u32>,
     runtime_aspect_ratio: Option<f64>,
@@ -198,6 +202,7 @@ impl BrowserRenderer {
             level: None,
             assets: None,
             bundled_nse_skin: None,
+            bundled_defaults: None,
             runtime: None,
             runtime_fps: None,
             runtime_aspect_ratio: None,
@@ -380,6 +385,13 @@ impl BrowserRenderer {
         Ok(())
     }
 
+    /// Retain the bundled Next SEKAI defaults archive for categories chosen as "Next SEKAI default".
+    pub fn load_next_sekai_defaults(&mut self, bytes: &[u8]) -> Result<()> {
+        browser_formats::validate_bundled_defaults(bytes)?;
+        self.bundled_defaults = Some(bytes.to_vec());
+        Ok(())
+    }
+
     pub fn load_level(&mut self, bytes: &[u8]) -> Result<()> {
         self.level = Some(browser_formats::load_level(bytes)?);
         if let Some(presentation) = &mut self.presentation {
@@ -411,6 +423,51 @@ impl BrowserRenderer {
             skin_name_override,
             self.bundled_nse_skin.as_ref(),
         )?;
+        self.install_resource_assets(assets);
+        Ok(())
+    }
+
+    /// Load a custom archive with an explicit choice per category. Each value
+    /// is "" (engine default), "none" (load nothing; the skin rejects it), or an
+    /// item name. Explicit names always come from `bytes`, never the bundled skin.
+    pub fn load_resources_with_selection(
+        &mut self,
+        bytes: &[u8],
+        skin: &str,
+        background: &str,
+        effect: &str,
+        particle: &str,
+    ) -> Result<()> {
+        let engine = self
+            .engine
+            .as_ref()
+            .context("load an engine before its resources")?;
+        let selection =
+            browser_formats::ResourceSelection::from_wire(skin, background, effect, particle);
+        let assets = browser_formats::load_resources_selected_with_defaults(
+            engine,
+            bytes,
+            selection,
+            self.bundled_nse_skin.as_ref(),
+            self.bundled_defaults.as_deref(),
+        )?;
+        self.install_resource_assets(assets);
+        Ok(())
+    }
+
+    /// Engine metadata default names per category, as a JSON object. Absent
+    /// categories are omitted.
+    pub fn engine_resource_defaults_json(&self) -> Result<String> {
+        let engine = self
+            .engine
+            .as_ref()
+            .context("load an engine before reading its resource defaults")?;
+        let defaults: std::collections::BTreeMap<String, String> =
+            engine.metadata.resource_defaults().into_iter().collect();
+        serde_json::to_string(&defaults).context("encoding engine resource defaults")
+    }
+
+    fn install_resource_assets(&mut self, assets: BrowserAssets) {
         self.skin_rgba_sha1 = self
             .diagnostics_enabled
             .then(|| sha1_hex(&assets.skin.rgba));
@@ -435,7 +492,6 @@ impl BrowserRenderer {
         self.assets = Some(assets);
         self.reset_runtime();
         self.last_summary = None;
-        Ok(())
     }
 
     /// Diagnostic view of the seek checkpoint store for the current runtime.
@@ -1118,6 +1174,16 @@ impl BrowserRenderer {
                 state,
             )?;
         }
+        let badge = &self.chart_presentation;
+        if badge.auto_play_badge {
+            crate::chart_presentation::auto_play_badge::render_auto_play_badge(
+                rgb,
+                width,
+                height,
+                badge.aspect_mode,
+                packet.time_seconds,
+            );
+        }
         crate::watermark::render_after_gameplay_ui(
             rgb,
             width,
@@ -1209,6 +1275,22 @@ impl BrowserRenderer {
                 packet.time_seconds,
             )?;
             let _ = existing_len;
+            let badge_plan_start = final_plan.textures.len();
+            if self.chart_presentation.auto_play_badge {
+                crate::chart_presentation::auto_play_badge::append_auto_play_badge_gpu_plan(
+                    &mut final_plan,
+                    self.chart_presentation.aspect_mode,
+                    packet.time_seconds,
+                );
+                let badge_rgba = crate::chart_presentation::auto_play_badge::badge_bitmap();
+                for tex in final_plan.textures.iter().skip(badge_plan_start) {
+                    if let Some(bitmap) = badge_rgba.as_ref() {
+                        if std::sync::Arc::ptr_eq(&bitmap.rgba, &tex.rgba) {
+                            texture_ids.push(AUTO_PLAY_BADGE_TEXTURE_ID);
+                        }
+                    }
+                }
+            }
             if final_plan.textures.len() > prev_len {
                 let badge = crate::watermark::attribution_badge_bitmap();
                 for tex in final_plan.textures.iter().skip(prev_len) {
@@ -1353,6 +1435,16 @@ impl BrowserRenderer {
                 }
             }
         }
+        if self.chart_presentation.auto_play_badge {
+            if let Some(bitmap) = crate::chart_presentation::auto_play_badge::badge_bitmap() {
+                info.push(crate::TextureInfo {
+                    id: AUTO_PLAY_BADGE_TEXTURE_ID,
+                    width: bitmap.width,
+                    height: bitmap.height,
+                    revision: 0,
+                });
+            }
+        }
         if self.watermark.enabled {
             let badge = crate::watermark::attribution_badge_bitmap();
             info.push(crate::TextureInfo {
@@ -1374,6 +1466,11 @@ impl BrowserRenderer {
     }
 
     pub fn texture_bytes(&self, id: u32) -> Result<&[u8]> {
+        if id == AUTO_PLAY_BADGE_TEXTURE_ID {
+            return crate::chart_presentation::auto_play_badge::badge_bitmap()
+                .map(|bitmap| bitmap.rgba.as_slice())
+                .context("AUTO-PLAY badge texture is unavailable");
+        }
         if id == WATERMARK_TEXTURE_ID {
             return Ok(crate::watermark::attribution_badge_bitmap().rgba.as_slice());
         }

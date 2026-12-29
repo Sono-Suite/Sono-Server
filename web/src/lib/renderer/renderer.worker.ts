@@ -15,6 +15,7 @@ type RendererWorkerRequest = {
   height?: number;
   name?: string;
   skinName?: string;
+  resourceSelection?: { skin: string; background: string; effect: string; particle: string };
   stage?: string;
   localSeconds?: number;
   totalSeconds?: number;
@@ -38,9 +39,12 @@ type RendererSession = {
   chart_end_evidence_json(width: number, height: number): string;
   load_engine(bytes: Uint8Array): void;
   load_next_sekai_skin(bytes: Uint8Array): void;
+  load_next_sekai_defaults(bytes: Uint8Array): void;
   load_level(bytes: Uint8Array): void;
   load_resources(bytes: Uint8Array): void;
   load_resources_with_skin_name(bytes: Uint8Array, skinName: string): void;
+  load_resources_with_selection(bytes: Uint8Array, skin: string, background: string, effect: string, particle: string): void;
+  engine_resource_defaults_json(): string;
   render_frame(frameIndex: number, fps: number, width: number, height: number): Uint8Array;
   evaluate_frame(frameIndex: number, fps: number, width: number, height: number): void;
   evaluate_frame_at_time(frameIndex: number, timeSeconds: number, width: number, height: number): void;
@@ -151,6 +155,10 @@ async function handleRequest(request: RendererWorkerRequest, requestedEpoch: num
         lastFrame = undefined;
         gpu?.clearTextures();
         break;
+      case 'load_next_sekai_defaults':
+        requireSession().load_next_sekai_defaults(new Uint8Array(requireBytes(request)));
+        result = true;
+        break;
       case 'load_next_sekai_skin':
         gpuTextureSnapshotCache.clear();
         requireSession().load_next_sekai_skin(new Uint8Array(requireBytes(request)));
@@ -164,10 +172,18 @@ async function handleRequest(request: RendererWorkerRequest, requestedEpoch: num
         break;
       case 'load_resources':
         gpuTextureSnapshotCache.clear();
-        requireSession().load_resources_with_skin_name(new Uint8Array(requireBytes(request)), request.skinName ?? '');
+        if (request.resourceSelection) {
+          const { skin, background, effect, particle } = request.resourceSelection;
+          requireSession().load_resources_with_selection(new Uint8Array(requireBytes(request)), skin, background, effect, particle);
+        } else {
+          requireSession().load_resources_with_skin_name(new Uint8Array(requireBytes(request)), request.skinName ?? '');
+        }
         result = true;
         lastFrame = undefined;
         gpu?.clearTextures();
+        break;
+      case 'engine_resource_defaults':
+        result = requireSession().engine_resource_defaults_json();
         break;
       case 'load_mv': {
         if (!request.source) throw new Error('Choose a local MV file or enter a remote MV URL.');
@@ -280,7 +296,7 @@ async function handleRequest(request: RendererWorkerRequest, requestedEpoch: num
         let mvVideoFrame: VideoFrame | undefined;
         const mvPromise = mvEnabled
           ? mvSource.applyAt(
-              (request.frameIndex ?? 0) / (request.fps ?? 60), width, height, mvBrightness, mvMediaOffsetSeconds, renderer,
+              mediaTimeSeconds(request), width, height, mvBrightness, mvMediaOffsetSeconds, renderer,
               () => requestedEpoch === epoch, true, false
             )
           : undefined;
@@ -420,7 +436,7 @@ async function handleRequest(request: RendererWorkerRequest, requestedEpoch: num
         const useMvGpuUpload = Boolean(request.backend && request.backend !== 'cpu' && !gpuFailure);
         const mvPromise = mvEnabled
           ? mvSource.applyAt(
-              (request.frameIndex ?? 0) / (request.fps ?? 60), width, height, mvBrightness, mvMediaOffsetSeconds, renderer,
+              mediaTimeSeconds(request), width, height, mvBrightness, mvMediaOffsetSeconds, renderer,
               () => requestedEpoch === epoch, useMvGpuUpload, request.debugValidation === true
             )
           : undefined;
@@ -526,7 +542,7 @@ async function handleRequest(request: RendererWorkerRequest, requestedEpoch: num
               if (mvGpu) {
                 mvVideoFrame?.close();
                 mvVideoFrame = undefined;
-                await mvSource.applyAt((request.frameIndex ?? 0) / (request.fps ?? 60), width, height, mvBrightness, mvMediaOffsetSeconds, renderer, () => requestedEpoch === epoch, false);
+                await mvSource.applyAt(mediaTimeSeconds(request), width, height, mvBrightness, mvMediaOffsetSeconds, renderer, () => requestedEpoch === epoch, false);
                 mvGpu = undefined;
               }
             }
@@ -605,6 +621,24 @@ async function advance(request: RendererWorkerRequest, requestedEpoch: number): 
   const width = request.width ?? 0;
   const height = request.height ?? 0;
   if (!Number.isInteger(target) || target < 0 || target > 1000000) throw new Error('Frame index is outside the browser limit.');
+  if (request.timeSeconds !== undefined) {
+    // Time-addressed evaluation for variable-speed export: one call steps the runtime to the exact watch time
+    // (substepped at 1/60 s, as the native export does). The frame index is informational only here.
+    if (!Number.isFinite(request.timeSeconds) || request.timeSeconds < 0) throw new Error('Watch time must be finite and non-negative.');
+    if (requestedEpoch !== epoch) throw new Error('Rendering cancelled.');
+    renderer.evaluate_frame_at_time(target, request.timeSeconds, width, height);
+    // Exact-frame bookkeeping no longer describes the runtime; the next exact call must start from a clean state.
+    lastFrame = undefined;
+    const timed: unknown[] = [];
+    let timedEventCount = 0;
+    for (const frame of JSON.parse(renderer.frame_audio_events_json())) {
+      const count = frame.events.length + frame.scheduled.length + frame.loop_starts.length + frame.loop_stops.length;
+      timedEventCount += count;
+      if (timedEventCount > 200000) throw new Error('Watch audio event count exceeds the browser request limit.');
+      if (count) timed.push(frame);
+    }
+    return timed;
+  }
   const aspect = width / height;
   if (lastFrame !== undefined && (target <= lastFrame || fps !== lastFps || aspect !== lastAspect)) {
     renderer.reset();
@@ -633,6 +667,11 @@ async function advance(request: RendererWorkerRequest, requestedEpoch: number): 
   }
   if (requestedEpoch !== epoch) throw new Error('Rendering cancelled.');
   return audio;
+}
+
+/** Media (MV) time for a request: the explicit watch time when given, otherwise frame index over fps. */
+function mediaTimeSeconds(request: RendererWorkerRequest): number {
+  return request.timeSeconds ?? (request.frameIndex ?? 0) / (request.fps ?? 60);
 }
 
 function requireSession(): RendererSession {
@@ -787,8 +826,9 @@ function initialize(basePath: string): Promise<void> {
       let bindings: RendererBindings;
       try {
         bindings = await import(/* @vite-ignore */ moduleUrl.href) as RendererBindings;
-      } catch {
-        throw new Error('Renderer WASM files are missing. From /web, run npm run renderer:wasm after installing the wasm32 target and wasm-bindgen CLI.');
+      } catch (error) {
+        const cause = error instanceof Error ? error.message : String(error);
+        throw new Error(`Could not load the renderer: ${cause}. Check the connection and reload. In a local checkout, the WASM files may be missing; from /web, run npm run renderer:wasm.`);
       }
       const wasm = await bindings.default(wasmUrl);
       wasmMemory = wasm.memory;

@@ -1,10 +1,10 @@
 import { RendererWorkerClient, type FrameAudioEvents, type RenderedPixels } from './client';
-import { exportTimeline } from './offline-export';
+import { exportTimeline, waitForEncodeQueue } from './offline-export';
 import { effectiveIntroFrames, effectiveResultsFrames, type ChartPresentationConfig } from './chart-presentation';
 import { buildAudioPlan, mixAudioBlock, type PcmClip } from './offline-audio';
 import { WebMMuxer, StreamingWebMMuxer } from './webm';
 import { PcmSpool } from './pcm-spool';
-import type { ExportFiles, ExportPhase, ExportResult, ExportSettings, ExportStageUpdate, ExportTelemetry } from './export-types';
+import type { AudioSpeedMode, ExportFiles, ExportPhase, ExportResult, ExportSettings, ExportStageUpdate, ExportTelemetry } from './export-types';
 import { resolveHardwareAccelerationPreference } from './export-types.ts';
 import { defaultReplayTouchOverlayConfig } from './replay-touch';
 import { frameRenderEtaSeconds, watchdogDiagnostic, workflowStepCount } from './export-progress';
@@ -100,7 +100,7 @@ export async function runWorkerExport(files: ExportFiles, settings: WorkerExport
     if (files.nextSekaiSkin) await client.loadNextSekaiSkin(files.nextSekaiSkin);
     const activeResources = files.resources ?? files.nextSekaiDefaults;
     if (!activeResources) throw new Error('No resource archive or bundled Next SEKAI defaults file was provided.');
-    await client.loadEngine(files.engine); await client.loadLevel(files.level); await client.loadResources(activeResources, files.skinName ?? '');
+    await client.loadEngine(files.engine); await client.loadLevel(files.level); await client.loadResources(activeResources, files.skinName ?? '', files.resourceSelection ?? undefined, files.nextSekaiDefaults ?? undefined);
     await client.setEngineOptionOverrides(settings.options);
     const watermarkEnabled = settings.watermark ?? true;
     if (watermarkEnabled) {
@@ -131,6 +131,9 @@ export async function runWorkerExport(files: ExportFiles, settings: WorkerExport
       const track = await client.loadReplayTouchFile(files.replayTouches);
       client.setReplayTouchConfig({ ...defaultReplayTouchOverlayConfig(), enabled: true });
       client.setReplayTouchTrack(track);
+    } else {
+      // Detach any track left by an earlier preview so the export output stays unchanged.
+      client.setReplayTouchTrack(null);
     }
     emit('preparation', 'Decoding local audio without an audio playback context.', true);
     const clips = new Map<number, PcmClip>(), names = new Map<string, PcmClip>();
@@ -185,7 +188,13 @@ export async function runWorkerExport(files: ExportFiles, settings: WorkerExport
       if (end <= settings.tail || (!evidence.finiteEntities && !bgm)) throw new Error('Chart end is indeterminate. Choose a manual end.');
       policy = evidence.policy;
     }
-    const timeline = exportTimeline(settings.entireChart ? 0 : settings.start, end, settings.fps, leadIn);
+    // Playback speed is the export rate: 1x keeps the frame-indexed path; any other speed renders each output frame at
+    // its watch time (see the timed render below). Audio uses the same speed and audio speed mode as the native export.
+    const playbackSpeed = settings.playbackSpeed ?? 1;
+    const audioSpeedMode: AudioSpeedMode = settings.audioSpeedMode ?? 'preserve-pitch';
+    const timedRender = playbackSpeed !== 1;
+    const onAudioWarning = (message: string) => { if (!warnings.includes(message)) warnings.push(message); };
+    const timeline = exportTimeline(settings.entireChart ? 0 : settings.start, end, settings.fps, leadIn, playbackSpeed);
     const leadFrames = timeline.leadFrames, total = timeline.outputCount;
     const duration = timeline.outputDuration, sampleFrames = Math.ceil(duration * 48000 - 1e-8);
     // Intro and results stages are optional and off by default. Native order: intro frames, chart frames, results frames.
@@ -196,7 +205,7 @@ export async function runWorkerExport(files: ExportFiles, settings: WorkerExport
     const chartSamples = sampleFrames, introSamples = Math.ceil(introFrames * 48000 / settings.fps - 1e-8);
     if (outputCount > 120000) throw new Error('Lead-in plus export exceeds 120000 frames.');
     telemetry.totalFrames = outputCount;
-    const withAudio = settings.audio && (!!bgm || clips.size > 0);
+    const withAudio = settings.audio && audioSpeedMode !== 'mute' && (!!bgm || clips.size > 0);
     const configuredFfmpegInputLimitMiB = settings.ffmpegInputLimitMiB ?? DEFAULT_FFMPEG_INPUT_LIMIT_MIB;
     const hasFfmpeg = settings.pipeline !== 'direct' && !(settings.pipeline === 'ffmpeg-audio' && !withAudio);
     telemetry.workflowSteps = workflowStepCount(hasFfmpeg,settings.pipeline,withAudio);
@@ -323,7 +332,7 @@ export async function runWorkerExport(files: ExportFiles, settings: WorkerExport
         if (chartStart < 0) count = Math.min(count, -chartStart);
         else if (chartStart < chartSamples) count = Math.min(count, chartSamples - chartStart);
         const pcm = chartStart >= 0 && chartStart < chartSamples
-          ? mixAudioBlock(voices, timeline.watchStart - leadFrames / settings.fps, chartStart, count)
+          ? mixAudioBlock(voices, timeline.watchStart - (leadFrames * playbackSpeed) / settings.fps, chartStart, count, playbackSpeed, audioSpeedMode, onAudioWarning)
           : new Float32Array(count * 2);
         if (pcmSpool) pcmSpool.write(pcm);
         else {
@@ -341,7 +350,7 @@ export async function runWorkerExport(files: ExportFiles, settings: WorkerExport
       const timestamp = Math.round(outputIndex * 1e6 / settings.fps), nextTimestamp = Math.round((outputIndex + 1) * 1e6 / settings.fps);
       const frame = new VideoFrame(stageCanvas, { timestamp, duration: nextTimestamp - timestamp });
       try { video!.encode(frame, { keyFrame: outputIndex % (settings.fps * 2) === 0 }); } finally { frame.close(); }
-      while (video!.encodeQueueSize >= 8) { await new Promise((resolve) => setTimeout(resolve, 0)); check(); }
+      await waitForEncodeQueue(video!, 8, check);
       writeAudioThrough(outputIndex);
     };
     const stageCanvas = new OffscreenCanvas(settings.width, settings.height);
@@ -368,10 +377,10 @@ export async function runWorkerExport(files: ExportFiles, settings: WorkerExport
             rendered = await pending;
           } else {
             discardPrefetched();
-            rendered = await client.renderFrame(chartFrame, settings.fps, settings.width, settings.height);
+            rendered = await client.renderFrame(chartFrame, settings.fps, settings.width, settings.height, timedRender ? timeline.watchTime(Math.max(0, index - leadFrames)) : undefined);
           }
           stageTimes.renderWaitMs += performance.now() - renderWaitStarted; stageTimes.renderCount++;
-          if ((settings.renderPrefetch ?? true) && leadFrames === 0 && index + 1 < total) {
+          if ((settings.renderPrefetch ?? true) && leadFrames === 0 && !timedRender && index + 1 < total) {
             const nextChartFrame = timeline.firstFrame + index + 1;
             const promise = client.renderFrame(nextChartFrame, settings.fps, settings.width, settings.height);
             void promise.catch(() => {});
@@ -420,23 +429,11 @@ export async function runWorkerExport(files: ExportFiles, settings: WorkerExport
       writeAudioThrough(index + introFrames);
       stageTimes.audioMs += performance.now() - audioStarted;
       stageTimes.videoQueueDepthSum += video.encodeQueueSize; stageTimes.videoQueueDepthSamples++; stageTimes.maxVideoQueueDepth = Math.max(stageTimes.maxVideoQueueDepth, video.encodeQueueSize);
-      const videoWaitStarted = performance.now(); let videoWaited = false;
-      while (video.encodeQueueSize >= 8) {
-        videoWaited = true;
-        await new Promise<void>((resolve) => {
-          const encoder = video!;
-          let timer: ReturnType<typeof setTimeout>;
-          const done = () => { clearTimeout(timer); encoder.removeEventListener('dequeue', done); resolve(); };
-          encoder.addEventListener('dequeue', done, { once: true });
-          // A bounded timer also rechecks cancellation and encoder failures if
-          // the browser does not deliver a dequeue event.
-          timer = setTimeout(done, 10);
-        });
-        check();
-      }
+      const videoWaitStarted = performance.now(); const videoWaited = video.encodeQueueSize >= 8;
+      await waitForEncodeQueue(video, 8, check);
       if (videoWaited) { stageTimes.videoQueueWaitMs += performance.now() - videoWaitStarted; stageTimes.videoQueueWaits++; }
       const audioWaitStarted = performance.now();
-      while (audio && audio.encodeQueueSize >= 16) { await new Promise((resolve) => setTimeout(resolve, 0)); check(); }
+      if (audio) await waitForEncodeQueue(audio, 16, check);
       stageTimes.audioQueueWaitMs += performance.now() - audioWaitStarted;
       const muxWaitStarted = performance.now();
       while (pendingWrites > 32) { await new Promise((resolve) => setTimeout(resolve, 0)); check(); }
@@ -511,7 +508,9 @@ export async function runWorkerExport(files: ExportFiles, settings: WorkerExport
     clearInterval(watchdog);
     if (video && video.state !== 'closed') video.close(); if (audio && audio.state !== 'closed') audio.close();
     if (output && output.state !== 'finalized') await output.cancel().catch(() => {});
-    if (writable && signal.aborted) await writable.abort().catch(() => {});
+    // A selected-file stream that did not finish (cancel or any encoder/mux failure) is aborted so the
+    // user's file handle is released instead of waiting for garbage collection.
+    if (writable && (signal.aborted || (output && output.state !== 'finalized'))) await writable.abort().catch(() => {});
     await spool?.dispose();
     await pcmSpool?.dispose();
     signal.removeEventListener('abort', cancel); client.dispose();

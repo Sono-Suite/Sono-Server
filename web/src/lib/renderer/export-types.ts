@@ -1,4 +1,6 @@
 import type { ExportStageRecord } from './export-stage-record';
+import type { WatchdogRecord } from './export-watchdog';
+import type { ResourceSelection } from './resource-archive.ts';
 
 export const MIN_PLAYBACK_SPEED = 1 / 128;
 export const MAX_PLAYBACK_SPEED = 128;
@@ -36,7 +38,7 @@ export type ExportSettings = {
   bgmVolume: number; sfxVolume: number; crf: number;
   backend: 'auto' | 'cpu' | 'webgpu'; options: Array<[number, number]>;
 };
-export type ExportFiles = { engine: File; level: File; resources: File; skinName?: string; nextSekaiSkin?: File | null; nextSekaiDefaults?: File | null; presentation?: File | null; bgm?: File | null; mv?: File | null; mvUrl?: string; replayTouches?: File | null };
+export type ExportFiles = { engine: File; level: File; resources: File; skinName?: string; /** Per-category choices for a custom archive; absent keeps the engine defaults (bundled resources). */ resourceSelection?: ResourceSelection | null; nextSekaiSkin?: File | null; nextSekaiDefaults?: File | null; presentation?: File | null; bgm?: File | null; mv?: File | null; mvUrl?: string; replayTouches?: File | null };
 export type ExportPhase = 'preparation' | 'rendering' | 'encoder-flush' | 'video-encoding' | 'audio-encoding' | 'muxing' | 'finalization' | 'file-delivery' | 'completed' | 'failed' | 'cancelled';
 export type FFmpegInitializationEvent = { stage: string; elapsedMs: number; url?: string; workerUrl?: string; status?: number; contentType?: string; error?: string; detail?: string };
 export type ExportDiagnostics = {
@@ -47,6 +49,8 @@ export type ExportDiagnostics = {
   ffmpegInitializationStage?: string; ffmpegInitializationElapsedMs?: number; ffmpegWorkerUrl?: string; ffmpegCoreUrl?: string; ffmpegWasmUrl?: string;
   ffmpegInitializationError?: string; ffmpegInitializationTrace?: FFmpegInitializationEvent[];
   deliveryStatus?: string; deliveredBytes?: number; watchdogWarnings: number;
+  /** Latest watchdog observation, or the stall that ended the job. A stall is never reported as a user cancellation. */
+  watchdog?: WatchdogRecord;
   mvDecodeMs?: number; mvCompositeMs?: number; mvFrameBytes?: number; mvFramesUpdated?: number; mvFrameBytesTotal?: number;
   renderPath?: 'direct-bitmap' | 'readback-composite' | 'cpu-fallback';
   adapterInfo?: string;

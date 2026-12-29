@@ -35,11 +35,15 @@
   import type { AspectMode } from '$lib/renderer/aspect-mode';
   import { blockingChecks, buildPreflight, buildRenderSummary, canStartRender, type QuickRenderInput } from '$lib/renderer/components/quick-render-preflight';
   import { checkFrameNumber, checkPlaybackSpeed } from '$lib/renderer/components/playback-input-checks';
-  import { watermarkMasterEnabled, watermarkModeFromSwitches, watermarkRuntimeConfigJson, watermarkSwitchesFromSavedPrefs, watermarkFontSizeFromSavedPrefs, WATERMARK_SIZE_REVISION, watermarkRuntimeError, watermarkRuntimeIsDefault, type WatermarkRuntimeSettings } from '$lib/renderer/components/watermark-runtime';
+  import { watermarkMasterEnabled, watermarkModeFromSwitches, watermarkModeLabel, type WatermarkModeId, watermarkRuntimeConfigJson, watermarkSwitchesFromSavedPrefs, watermarkFontSizeFromSavedPrefs, WATERMARK_SIZE_REVISION, watermarkRuntimeError, watermarkRuntimeIsDefault, type WatermarkRuntimeSettings } from '$lib/renderer/components/watermark-runtime';
   import { defaultExportContainer, savedExportContainer } from '$lib/renderer/export-defaults';
   import QuickRenderPanel from '$lib/renderer/components/QuickRenderPanel.svelte';
+  import {
+    OPTIONAL_RESOURCE_CATEGORIES, RESOURCE_BUILTIN, RESOURCE_CATEGORIES, RESOURCE_LABELS, RESOURCE_NEXT_SEKAI_DEFAULT, RESOURCE_NONE, readResourceCatalog, resolveResourceSelection,
+    resourceFallbackNotices, resourceSelectionKey, resourceSelectionProblems, type EngineResourceDefaults, type ResourceCatalog, type ResourceCategory, type ResourceSelection
+  } from '$lib/renderer/resource-archive';
 
-  type LoadedFiles = { engine: File; level: File; resources: File; skinName: string };
+  type LoadedFiles = { engine: File; level: File; resources: File; resourceKey: string };
   type EngineOption = {
     type?: string;
     name?: string;
@@ -87,7 +91,15 @@
   let engineSelectionGeneration = 0;
   let levelFile = $state<File | null>(null);
   let resourcesFile = $state<File | null>(null);
-  let skinName = $state('');
+  // Custom archive: item lists read from the archive directory, and one choice per category.
+  let resourceCatalog = $state<ResourceCatalog | null>(null);
+  /** Engine metadata defaults the current selection was resolved against (for the fallback notices). */
+  let resourceEngineDefaults = $state<EngineResourceDefaults>({});
+  let resourceCatalogError = $state('');
+  let resourceSelection = $state<ResourceSelection>({ skins: null, backgrounds: null, effects: null, particles: null });
+  /** Notices for every automatic resource fallback in the current selection; empty when the user chose everything. */
+  const resourceNotices = $derived(resourcesFile && resourceCatalog ? resourceFallbackNotices(resourceCatalog, resourceEngineDefaults, resourceSelection) : []);
+  let resourceCatalogGeneration = 0;
   let presentationFile = $state<File | null>(null);
   let mvFile = $state<File | null>(null);
   let mvUrl = $state('');
@@ -279,6 +291,8 @@
     engineLoadError,
     resourcesAvailable: Boolean(effectiveResourcesFile()),
     usingBundledResources: !resourcesFile && Boolean(engineFile && engineFile === bundledEngineFile && bundledDefaultsFile),
+    resourceChoiceProblems: resourceChoiceProblems(),
+    resourceFallbackNotes: resourceNotices,
     width: Number(width),
     height: Number(height),
     fps: Number(fps),
@@ -529,7 +543,10 @@
       if (file) void loadSelectedEngineOptions(file, engineSelectionGeneration);
     }
     if (kind === 'level') levelFile = file;
-    if (kind === 'resources') resourcesFile = file;
+    if (kind === 'resources') {
+      resourcesFile = file;
+      void readArchiveChoices(file);
+    }
     loadedFiles = null;
     error = '';
     warning = '';
@@ -591,6 +608,7 @@
       engineOptions = options;
       optionValues = options.map((option) => option.def);
       configuredEngineFile = file;
+      await refreshResourceSelection();
       await saveOptionValues();
     } catch (reason) {
       if (selectionGeneration === engineSelectionGeneration && engineFile === file) {
@@ -808,10 +826,68 @@
     }
   }
 
+  function unsetResourceSelection(): ResourceSelection {
+    return { skins: null, backgrounds: null, effects: null, particles: null };
+  }
+
+  function resetResourceChoices() {
+    resourceCatalog = null;
+    resourceCatalogError = '';
+    resourceSelection = unsetResourceSelection();
+    resourceCatalogGeneration += 1;
+  }
+
+  /** Read the item list of a chosen archive (its directory only), then preselect the choices. */
+  async function readArchiveChoices(file: File | null) {
+    resetResourceChoices();
+    if (!file) return;
+    const generation = resourceCatalogGeneration;
+    try {
+      const catalog = await readResourceCatalog(file);
+      if (generation !== resourceCatalogGeneration) return;
+      resourceCatalog = catalog;
+      await refreshResourceSelection();
+    } catch (reason) {
+      if (generation !== resourceCatalogGeneration) return;
+      resourceCatalogError = `Could not read the resource archive (${messageOf(reason)}).`;
+    }
+  }
+
+  /** Re-resolve the choices from the archive and the loaded engine's defaults. A valid user choice is kept. */
+  async function refreshResourceSelection() {
+    if (!resourceCatalog) return;
+    let defaults: EngineResourceDefaults = {};
+    if (client && engineFile && configuredEngineFile === engineFile) {
+      try {
+        defaults = await client.engineResourceDefaults();
+      } catch {
+        defaults = {};
+      }
+    }
+    const bundledEngine = Boolean(bundledEngineFile && engineFile === bundledEngineFile);
+    resourceCatalog = { ...resourceCatalog, builtinSkin: bundledEngine, bundledDefaults: bundledEngine };
+    resourceEngineDefaults = defaults;
+    resourceSelection = resolveResourceSelection(resourceCatalog, defaults, resourceSelection);
+  }
+
+  /** Why a custom archive cannot render yet. Empty for bundled resources or a complete selection. */
+  function resourceChoiceProblems(): string[] {
+    if (!resourcesFile) return [];
+    if (resourceCatalogError) return [resourceCatalogError];
+    if (!resourceCatalog) return ['Reading the resource archive…'];
+    return resourceSelectionProblems(resourceCatalog, resourceSelection);
+  }
+
+  function chooseResourceItem(category: ResourceCategory, value: string) {
+    resourceSelection = { ...resourceSelection, [category]: value || null };
+    summary = null;
+    error = '';
+  }
+
   function clearResourceOverrides() {
     resourcesFile = null;
     if (resourcesInput) resourcesInput.value = '';
-    skinName = '';
+    resetResourceChoices();
     loadedFiles = null;
     summary = null;
     error = '';
@@ -840,6 +916,19 @@
   function refreshWatermarkPreview() {
     persistRenderSettings();
     if (engineFile && levelFile && effectiveResourcesFile() && !busy && !playing) void renderFrame();
+  }
+
+  /** The watermark mode the two stored switches select. A loaded custom-only state is reported, not offered. */
+  const watermarkModeSelection = $derived<WatermarkModeId>(watermarkModeFromSwitches(watermarkMasterOn, watermarkMovingEnabled, watermarkEnabled));
+
+  /** Applies one of the three supported modes (default, custom with default, none); this replaces a loaded custom-only state. */
+  function setWatermarkMode(mode: string) {
+    const switches = mode === 'custom_with_default'
+      ? { attribution: true, moving: true }
+      : mode === 'none' ? { attribution: false, moving: false } : { attribution: true, moving: false };
+    watermarkEnabled = switches.attribution;
+    watermarkMovingEnabled = switches.moving;
+    refreshWatermarkPreview();
   }
 
   // Restores every browser setting to its schema default. Loaded files, the bundled engine and
@@ -941,10 +1030,11 @@
     if (!client || !engineFile || !levelFile || !activeResources) {
       throw new Error('Choose an engine package, LevelData file, and SCP resource archive first.');
     }
-    const normalizedSkinName = skinName.trim();
+    const customArchive = resourcesFile !== null;
+    const resourceKey = customArchive ? resourceSelectionKey(resourceSelection) : '';
     const engineChanged = loadedFiles?.engine !== engineFile;
     const levelChanged = engineChanged || loadedFiles?.level !== levelFile;
-    const resourcesChanged = engineChanged || loadedFiles?.resources !== activeResources || loadedFiles?.skinName !== normalizedSkinName;
+    const resourcesChanged = engineChanged || loadedFiles?.resources !== activeResources || loadedFiles?.resourceKey !== resourceKey;
 
     if (engineChanged || levelChanged || resourcesChanged) {
       status = 'Loading selected files into the local renderer...';
@@ -965,7 +1055,12 @@
         }
       }
       if (resourcesChanged) {
-        await client.loadResources(activeResources, normalizedSkinName);
+        if (customArchive) {
+          await refreshResourceSelection();
+          const problems = resourceChoiceProblems();
+          if (problems.length > 0) throw new Error(problems.join(' '));
+        }
+        await client.loadResources(activeResources, '', customArchive ? resourceSelection : undefined, bundledDefaultsFile ?? undefined);
       }
       if (engineChanged) {
         await saveOptionValues();
@@ -973,7 +1068,7 @@
       if (levelChanged) {
         bgmOffset = await client.bgmOffsetSeconds();
       }
-      loadedFiles = { engine: engineFile, level: levelFile, resources: activeResources, skinName: normalizedSkinName };
+      loadedFiles = { engine: engineFile, level: levelFile, resources: activeResources, resourceKey: customArchive ? resourceSelectionKey(resourceSelection) : '' };
     }
     let activePresentation = presentationFile;
     if (!activePresentation && bundledEngineFile && engineFile === bundledEngineFile) {
@@ -1399,6 +1494,10 @@
     if (exportMode === 'recording') return recordVideo();
     const activeResources = effectiveResourcesFile();
     if (busy || !engineFile || !levelFile || !activeResources) return;
+    if (resourcesFile && resourceChoiceProblems().length > 0) {
+      error = resourceChoiceProblems().join(' ');
+      return;
+    }
     busy = true;
     exporting = true;
     error = '';
@@ -1419,7 +1518,7 @@
         activePresentation = await loadBundledPresentation();
       }
       const usingBundledNse = Boolean(bundledEngineFile && engineFile === bundledEngineFile);
-      const exportFiles = { engine: engineFile, level: levelFile, resources: activeResources, skinName: skinName.trim(), nextSekaiSkin: usingBundledNse ? bundledSkinFile : null, nextSekaiDefaults: usingBundledNse ? bundledDefaultsFile : null, bgm: audioFile, presentation: activePresentation, mv: mvFile, mvUrl: mvFile ? undefined : mvUrl.trim() || undefined, replayTouches: replayTouchOverlayActive ? replayTouchFile : null };
+      const exportFiles = { engine: engineFile, level: levelFile, resources: activeResources, skinName: '', resourceSelection: resourcesFile ? $state.snapshot(resourceSelection) : null, nextSekaiSkin: usingBundledNse ? bundledSkinFile : null, nextSekaiDefaults: usingBundledNse ? bundledDefaultsFile : null, bgm: audioFile, presentation: activePresentation, mv: mvFile, mvUrl: mvFile ? undefined : mvUrl.trim() || undefined, replayTouches: replayTouchOverlayActive ? replayTouchFile : null };
       const exportSettings: ExportSettings & { watermarkConfig?: WatermarkRuntimeSettings } = {
         width, height, fps, container: exportContainer, videoCodec: exportCodec, pipeline: exportPipeline,
         start: Number(exportStart), end: Number(exportEnd), bitrate: Number(exportBitrate), audioBitrate: Number(exportAudioBitrate),
@@ -1442,7 +1541,8 @@
       status = `Saved offline ${result.extension === 'webm' ? 'WebM' : 'MP4'}: ${result.frames} frames, ${result.duration.toFixed(3)} seconds, ${result.codec}${result.audio ? ' + audio' : ''}.`;
       warning = result.warnings.join('\n');
     } catch (reason) {
-      error = messageOf(reason); status = 'Offline export stopped or cancelled.';
+      error = messageOf(reason);
+      status = exportManager.state.telemetry?.diagnostics.watchdog?.kind === 'stall' ? 'Offline export stopped by the watchdog; no file was delivered.' : 'Offline export stopped or cancelled.';
     } finally {
       exporting = false;
       busy = false;
@@ -1772,6 +1872,8 @@
     <div class="grid min-w-0 gap-5 lg:grid-cols-[minmax(0,1fr)_24rem] xl:grid-cols-[minmax(0,1fr)_26rem]">
       <!-- Left: preview, transport, Quick Render check and export action -->
       <div class="flex min-w-0 flex-col gap-3">
+        <section class="flex min-w-0 flex-col gap-3" aria-label="Preview" data-preview-section>
+        <h2 class="m-0 text-xs font-bold uppercase tracking-wider text-cyan-800 dark:text-cyan-300">Preview</h2>
         <div bind:this={previewContainer} class="relative flex aspect-video w-full items-center justify-center overflow-hidden rounded-xl border border-slate-800/80 bg-slate-950 shadow-inner">
           <canvas class="max-h-full max-w-full object-contain" class:block={usingDirectPreview} class:hidden={!usingDirectPreview} bind:this={previewCanvas} width="960" height="540" aria-label="Direct WebGPU preview frame"></canvas>
           <canvas class="max-h-full max-w-full object-contain" class:block={!usingDirectPreview} class:hidden={usingDirectPreview} bind:this={canvas} width="960" height="540" aria-label="Rendered chart frame"></canvas>
@@ -1822,7 +1924,9 @@
             {/if}
           </label>
           </div>
-        <div class="flex flex-wrap items-center gap-2.5 rounded-xl border border-emerald-800/30 bg-emerald-50/40 p-3 dark:border-emerald-300/20 dark:bg-emerald-950/20">
+        </section>
+        <section class="flex flex-wrap items-center gap-2.5 rounded-xl border border-emerald-800/30 bg-emerald-50/40 p-3 dark:border-emerald-300/20 dark:bg-emerald-950/20" aria-label="Export" data-export-section>
+          <h2 class="m-0 w-full text-xs font-bold uppercase tracking-wider text-emerald-900 dark:text-emerald-200">Export</h2>
           <button class="min-h-11 rounded-lg bg-emerald-800 px-5 py-2 text-sm font-bold text-white disabled:opacity-50" onclick={exportVideo} disabled={busy || !renderReady}>
             {exporting ? 'Exporting…' : exportMode === 'offline' ? `Export offline ${exportContainer === 'webm' ? 'WebM' : 'MP4'}` : 'Record real-time WebM'}
           </button>
@@ -1844,7 +1948,7 @@
               <progress class="mt-1 w-full" value={exportTelemetry.frameProgress} max="1"></progress>
             </div>
           {/if}
-        </div>
+        </section>
         <QuickRenderPanel checks={preflight} summary={renderSummary} ready={renderReady} onCheckInputs={checkInputs} />
         <div class="grid gap-1.5 text-xs text-slate-600 dark:text-slate-300">
           <p class="m-0 min-h-5 text-sm text-slate-700 dark:text-slate-200" aria-live="polite">{status}</p>
@@ -2005,7 +2109,8 @@
           {#if exportTelemetry.diagnostics.ffmpegWasmBytes}<p>FFmpeg WASM linear memory: {(exportTelemetry.diagnostics.ffmpegWasmBytes / 1048576).toFixed(1)} MiB. This is FFmpeg's allocated linear memory, not renderer memory.</p>{/if}
           {#if exportTelemetry.diagnostics.ffmpegEstimatedWorkingSetBytes}<p>FFmpeg projected staged working set: {(exportTelemetry.diagnostics.ffmpegEstimatedWorkingSetBytes / 1048576).toFixed(0)} MiB. This estimate covers multiple full-buffer copies and is separate from the FFmpeg WASM heap reading.</p>{/if}
           {#if exportTelemetry.diagnostics.jsHeapBytes}<p>Export worker JavaScript heap: {(exportTelemetry.diagnostics.jsHeapBytes / 1048576).toFixed(1)} MiB when this browser exposes the measurement.</p>{/if}
-          {#if exportTelemetry.diagnostics.watchdogWarnings}<p role="status">Watchdog recorded {exportTelemetry.diagnostics.watchdogWarnings} quiet-phase warning(s). The job remains active; no automatic cancellation occurred.</p>{/if}
+          {#if exportTelemetry.diagnostics.watchdogWarnings}<p role="status">Watchdog recorded {exportTelemetry.diagnostics.watchdogWarnings} observation(s). The job remains active unless a stall is reported below.</p>{/if}
+          {#if exportTelemetry.diagnostics.watchdog}{@const watchdogRecord = exportTelemetry.diagnostics.watchdog}<p role="status" class="break-all {watchdogRecord.kind === 'stall' ? 'text-red-700 dark:text-red-300' : ''}">{watchdogRecord.kind === 'stall' ? 'Watchdog stopped this export' : 'Watchdog observation'}: {watchdogRecord.reason} in {watchdogRecord.phase} ({watchdogRecord.backend}) · elapsed {(watchdogRecord.elapsedMs / 1000).toFixed(1)} s · last progress {watchdogRecord.lastProgressMs < 0 ? 'none' : `${(watchdogRecord.lastProgressMs / 1000).toFixed(1)} s after phase entry`} · expected {(watchdogRecord.expectedMs / 1000).toFixed(1)} s · action {watchdogRecord.action}</p>{/if}
           {#if exportTelemetry.phaseTimingsMs}<p>Phase times (seconds): {Object.entries(exportTelemetry.phaseTimingsMs).map(([phase, ms]) => `${phase} ${((ms ?? 0) / 1000).toFixed(1)}`).join(' · ')}</p>{/if}
           {#if exportTelemetry.diagnostics.deliveryStatus}<p>File delivery: {exportTelemetry.diagnostics.deliveryStatus} · {(exportTelemetry.diagnostics.deliveredBytes ?? 0) / 1048576} MiB</p>{/if}
         </div>
@@ -2047,7 +2152,7 @@
           <label class="grid min-w-0 gap-2 font-semibold"><span>Rendering backend</span><select class="min-h-11 w-full min-w-0 max-w-full rounded-lg border border-slate-400 bg-white p-3 dark:bg-slate-900" bind:value={backendMode} onchange={persistRenderSettings} disabled={busy}><option value="auto">Automatic (WebGPU with CPU fallback)</option><option value="cpu">CPU</option><option value="webgpu">WebGPU (reports fallback if unavailable)</option></select></label>
           <label class="flex min-h-11 min-w-0 items-center gap-3"><input type="checkbox" bind:checked={hudEnabled} onchange={persistRenderSettings} disabled={busy || !effectivePresentationFile()} />Show presentation HUD</label>
           <label class="grid min-w-0 gap-2 font-semibold"><span>HUD render mode</span><select class="min-h-11 w-full min-w-0 max-w-full rounded-lg border border-slate-400 bg-white p-3 dark:bg-slate-900" bind:value={hudRenderMode} onchange={persistRenderSettings} disabled={busy || !hudEnabled || !effectivePresentationFile()}><option value="faithful">Faithful HUD (Default)</option><option value="fast">Fast HUD (Experimental)</option></select></label>
-          <label class="flex min-h-11 min-w-0 items-center gap-3"><input type="checkbox" bind:checked={watermarkEnabled} onchange={() => { persistRenderSettings(); if (engineFile && levelFile && effectiveResourcesFile() && !busy && !playing) void renderFrame(); }} disabled={busy} />Show attribution watermark</label>
+          <label class="grid min-w-0 gap-2 font-semibold"><span>Watermark mode</span><select class="min-h-11 w-full min-w-0 max-w-full rounded-lg border border-slate-400 bg-white p-3 dark:bg-slate-900" value={watermarkModeSelection} onchange={(event) => setWatermarkMode(event.currentTarget.value)} disabled={busy} data-watermark-mode><option value="default">Attribution (default)</option><option value="custom_with_default">Attribution and moving text</option><option value="none">Off</option>{#if watermarkModeSelection === 'custom_only'}<option value="custom_only" disabled>{watermarkModeLabel(watermarkEnabled, watermarkMovingEnabled)} (loaded; choose a mode to replace it)</option>{/if}</select></label>
           <fieldset class="grid gap-3 rounded-lg border border-slate-300 p-3 dark:border-slate-700" data-watermark-controls>
             <legend class="px-1 text-sm font-semibold">Attribution line</legend>
             <label class="grid max-w-xl gap-2 text-sm font-semibold sm:grid-cols-[8rem_1fr_4rem] sm:items-center">
@@ -2062,11 +2167,13 @@
             </label>
             <p class="m-0 text-xs text-slate-600 dark:text-slate-300">The attribution wording is fixed and uses Noto Sans JP ExtraBold 800.</p>
           </fieldset>
-          <fieldset class="grid gap-3 rounded-lg border border-slate-300 p-3 dark:border-slate-700" data-moving-watermark-controls>
-            <legend class="px-1 text-sm font-semibold">Moving text watermark <small class="font-normal text-amber-800 dark:text-amber-300">Experimental, off by default</small></legend>
-            <label class="flex min-h-11 min-w-0 items-center gap-3"><input type="checkbox" bind:checked={watermarkMovingEnabled} onchange={refreshWatermarkPreview} disabled={busy || watermarkRuntimeSupported === false} />Show moving text watermark</label>
-            <label class="grid min-w-0 gap-2 font-semibold"><span>Moving watermark text</span><input class="min-w-0 rounded-lg border border-slate-400 p-3 dark:bg-slate-900" type="text" maxlength="64" bind:value={watermarkText} onchange={refreshWatermarkPreview} disabled={busy || !watermarkMovingEnabled || watermarkRuntimeSupported === false} /></label>
+          <details class="rounded-lg border border-slate-300 p-3 dark:border-slate-700" data-settings-section="moving-watermark" open={watermarkMovingEnabled}>
+            <summary class="cursor-pointer text-sm font-semibold">Experimental moving text watermark <small class="font-normal text-amber-800 dark:text-amber-300">{watermarkMovingEnabled ? 'On' : 'Off by default'}</small></summary>
+          <fieldset class="mt-3 grid gap-3" data-moving-watermark-controls>
+            <legend class="sr-only">Moving text watermark</legend>
+            <label class="grid min-w-0 gap-2 font-semibold"><span>Moving watermark text</span><input class="min-w-0 rounded-lg border border-slate-400 p-3 dark:bg-slate-900" type="text" maxlength="1024" bind:value={watermarkText} onchange={refreshWatermarkPreview} disabled={busy || !watermarkMovingEnabled || watermarkRuntimeSupported === false} /></label>
           </fieldset>
+          </details>
           {#if watermarkRuntimeSupported === false}
             <p class="m-0 text-sm text-amber-800 dark:text-amber-300" role="status">Watermark text and size need a renderer update. Until the renderer WASM is rebuilt (npm --prefix web run renderer:wasm), the default attribution is used.</p>
           {:else if watermarkControlsError}
@@ -2182,6 +2289,12 @@
           <p class="mb-0 mt-2 text-sm text-slate-600 dark:text-slate-300">The bundled engine is selected automatically; its settings load as soon as the engine is ready.</p>
         {/if}
       </details>
+      {#if resourceNotices.length > 0}
+        <div class="mb-3 rounded-xl border border-amber-700 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-400 dark:bg-amber-950/40 dark:text-amber-100" role="status" data-resource-fallbacks>
+          <p class="m-0 font-semibold">Automatic resource fallbacks (rendering is not blocked)</p>
+          <ul class="m-0 mt-1 list-disc pl-5">{#each resourceNotices as notice (notice)}<li>{notice}</li>{/each}</ul>
+        </div>
+      {/if}
       <details class="rounded-xl border border-slate-300 p-4 dark:border-slate-700" data-settings-section="custom-resources" bind:open={resourcesDetailsOpen}>
         <summary class="cursor-pointer font-semibold">Custom resources</summary>
       <label class="grid gap-2 font-semibold">
@@ -2189,12 +2302,33 @@
         <input bind:this={resourcesInput} class="w-full rounded-lg border border-slate-400 bg-white p-3 dark:bg-slate-900" type="file" accept=".scp,.zip,application/zip" onchange={(event) => chooseFile(event, 'resources')} disabled={busy} />
         <small class="break-all text-sm font-normal text-slate-600 dark:text-slate-300">{resourcesFile?.name ?? (bundledDefaultsFile && engineFile === bundledEngineFile ? 'Using pre-bundled Next SEKAI SFX, particles, and background (choose an SCP to override)' : 'SCP archive with the selected engine skin and optional resources')}</small>
       </label>
-      {#if resourcesFile || skinName.trim()}<button type="button" class="justify-self-start rounded-lg border border-slate-400 px-3 py-2 text-sm" onclick={clearResourceOverrides} disabled={busy}>Use bundled / engine defaults</button>{/if}
-      <label class="grid gap-2 font-semibold">
-        <span>Skin resource name (optional)</span>
-        <input class="w-full rounded-lg border border-slate-400 bg-white p-3 font-normal dark:bg-slate-900" type="text" bind:value={skinName} placeholder="Use the engine metadata default" disabled={busy} />
-        <small class="text-sm font-normal text-slate-600 dark:text-slate-300">Enter a skin name when it differs from the engine default.</small>
-      </label>
+      {#if resourcesFile}<button type="button" class="justify-self-start rounded-lg border border-slate-400 px-3 py-2 text-sm" onclick={clearResourceOverrides} disabled={busy}>Use bundled / engine defaults</button>{/if}
+      {#if resourcesFile}
+        <div class="grid gap-3" data-resource-choices>
+          {#if resourceCatalogError}
+            <p class="m-0 break-words text-sm text-red-700 dark:text-red-300" role="alert">{resourceCatalogError}</p>
+          {:else if !resourceCatalog}
+            <p class="m-0 text-sm text-slate-600 dark:text-slate-300" role="status">Reading the resource archive…</p>
+          {:else}
+            {#each RESOURCE_CATEGORIES as category (category)}
+              {@const items = resourceCatalog[category]}
+              <label class="grid gap-2 font-semibold">
+                <span>{RESOURCE_LABELS[category]}{OPTIONAL_RESOURCE_CATEGORIES.includes(category) ? ' (optional)' : ''}</span>
+                <select class="w-full rounded-lg border border-slate-400 bg-white p-3 font-normal dark:bg-slate-900" value={resourceSelection[category] ?? ''} onchange={(event) => chooseResourceItem(category, event.currentTarget.value)} disabled={busy} data-resource-select={category}>
+                  {#if resourceSelection[category] === null}<option value="" disabled>Choose one</option>{/if}
+                  {#if OPTIONAL_RESOURCE_CATEGORIES.includes(category)}<option value={RESOURCE_NONE}>None</option>{/if}
+                  {#if category === 'skins' && resourceCatalog.builtinSkin}<option value={RESOURCE_BUILTIN}>Next SEKAI default</option>{/if}
+                  {#if OPTIONAL_RESOURCE_CATEGORIES.includes(category) && resourceCatalog.bundledDefaults}<option value={RESOURCE_NEXT_SEKAI_DEFAULT}>Next SEKAI default</option>{/if}
+                  {#each items as item (item)}<option value={item}>{item}</option>{/each}
+                </select>
+                {#if items.length === 0}
+                  <small class="text-sm font-normal text-slate-600 dark:text-slate-300">{OPTIONAL_RESOURCE_CATEGORIES.includes(category) ? `This file has no ${RESOURCE_LABELS[category].toLowerCase()}.` : (resourceCatalog.builtinSkin ? 'This file has no skins, so the built-in one is used.' : 'This file has no skins, so it cannot render.')}</small>
+                {/if}
+              </label>
+            {/each}
+          {/if}
+        </div>
+      {/if}
       </details>
           <label class="grid min-w-0 gap-2 font-semibold"><span>Presentation ZIP override</span><input bind:this={presentationInput} class="w-full min-w-0 max-w-full rounded-lg border border-slate-400 p-3 dark:bg-slate-900" type="file" accept=".zip" onchange={(event) => { presentationFile = event.currentTarget.files?.[0] ?? null; }} disabled={busy} /><small class="min-w-0 break-words text-sm font-normal">The pinned presentation pack is selected automatically with the bundled Next SEKAI Engine. Choose a ZIP to override it. Other engines keep their existing presentation selection.</small></label>
           {#if presentationFile}<button type="button" class="justify-self-start rounded-lg border border-slate-400 px-3 py-2" onclick={resetPresentationOverride} disabled={busy}>Use bundled/default presentation</button>{/if}

@@ -40,6 +40,11 @@ impl RendererSession {
         self.renderer.load_next_sekai_skin(bytes).map_err(js_error)
     }
 
+    /// Keep the bundled Next SEKAI defaults archive for categories chosen as "Next SEKAI default".
+    pub fn load_next_sekai_defaults(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
+        self.renderer.load_next_sekai_defaults(bytes).map_err(js_error)
+    }
+
     pub fn load_level(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
         self.renderer.load_level(bytes).map_err(js_error)
     }
@@ -68,6 +73,28 @@ impl RendererSession {
     ) -> Result<(), JsValue> {
         self.renderer
             .load_resources_with_skin_name(bytes, (!skin_name.is_empty()).then_some(skin_name))
+            .map_err(js_error)
+    }
+
+    /// Load a custom archive with one choice per category. Each value is "" (engine
+    /// default), "none" (load nothing; the skin rejects it), or an item name.
+    pub fn load_resources_with_selection(
+        &mut self,
+        bytes: &[u8],
+        skin: &str,
+        background: &str,
+        effect: &str,
+        particle: &str,
+    ) -> Result<(), JsValue> {
+        self.renderer
+            .load_resources_with_selection(bytes, skin, background, effect, particle)
+            .map_err(js_error)
+    }
+
+    /// Engine metadata default names per category as a JSON object.
+    pub fn engine_resource_defaults_json(&self) -> Result<String, JsValue> {
+        self.renderer
+            .engine_resource_defaults_json()
             .map_err(js_error)
     }
 
@@ -187,12 +214,20 @@ impl RendererSession {
     }
 
     pub fn gpu_frame_binary_json(&mut self) -> Result<String, JsValue> {
-        let packet = self.last_packet.as_ref().ok_or_else(|| JsValue::from_str("evaluate a frame first"))?;
-        let frame = self.renderer.prepare_gpu(packet, self.width, self.height).map_err(js_error)?;
+        let packet = self
+            .last_packet
+            .as_ref()
+            .ok_or_else(|| JsValue::from_str("evaluate a frame first"))?;
+        let frame = self
+            .renderer
+            .prepare_gpu(packet, self.width, self.height)
+            .map_err(js_error)?;
         self.gpu_instance_data.clear();
         let mut batches: Vec<[u32; 4]> = Vec::new();
         for (index, draw) in frame.draws.iter().enumerate() {
-            if draw.params.len() != 36 { return Err(JsValue::from_str("prepared GPU draw has invalid stride")); }
+            if draw.params.len() != 36 {
+                return Err(JsValue::from_str("prepared GPU draw has invalid stride"));
+            }
             self.gpu_instance_data.extend_from_slice(&draw.params);
             if let Some(last) = batches
                 .last_mut()
@@ -211,11 +246,16 @@ impl RendererSession {
             "after_background_end_draw": frame.after_background_end_draw,
             "ui": frame.ui,
             "batches": batches,
-        })).map_err(js_error)
+        }))
+        .map_err(js_error)
     }
 
-    pub fn gpu_instance_data_ptr(&self) -> u32 { self.gpu_instance_data.as_ptr() as usize as u32 }
-    pub fn gpu_instance_data_len(&self) -> u32 { self.gpu_instance_data.len() as u32 }
+    pub fn gpu_instance_data_ptr(&self) -> u32 {
+        self.gpu_instance_data.as_ptr() as usize as u32
+    }
+    pub fn gpu_instance_data_len(&self) -> u32 {
+        self.gpu_instance_data.len() as u32
+    }
 
     pub fn texture_info_json(&self) -> Result<String, JsValue> {
         serde_json::to_string(&self.renderer.texture_info().map_err(js_error)?).map_err(js_error)
