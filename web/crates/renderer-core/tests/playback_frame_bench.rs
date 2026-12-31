@@ -24,9 +24,7 @@ fn playback_frame_times() {
         let mut times = Vec::with_capacity(7201);
         for frame in 0..=7200 {
             let start = Instant::now();
-            renderer
-                .evaluate_frame(frame, 60, 320, 180)
-                .expect("frame");
+            renderer.evaluate_frame(frame, 60, 320, 180).expect("frame");
             times.push(start.elapsed().as_secs_f64() * 1000.0);
         }
         times.sort_by(f64::total_cmp);

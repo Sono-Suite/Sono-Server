@@ -105,11 +105,17 @@ fn checkpoint_seek_benchmark() {
         }
         let forward = start.elapsed().as_secs_f64() * 1000.0;
         let full = renderer.checkpoint_stats();
-        println!("BENCH rep={rep} after_playback entries={} bytes={} frames={:?}", full.entries, full.bytes, full.frames);
+        println!(
+            "BENCH rep={rep} after_playback entries={} bytes={} frames={:?}",
+            full.entries, full.bytes, full.frames
+        );
 
         let loaded = renderer.checkpoint_stats().frames;
         let latest_gap_end = loaded.last().copied().unwrap_or(last_frame);
-        for (label, target) in [("latest_frame", last_frame), ("latest_full_gap", latest_gap_end)] {
+        for (label, target) in [
+            ("latest_frame", last_frame),
+            ("latest_full_gap", latest_gap_end),
+        ] {
             renderer
                 .evaluate_frame(1, FPS, WIDTH, HEIGHT)
                 .expect("go to the start");
@@ -162,7 +168,10 @@ fn checkpoint_seek_benchmark() {
         let worst = start.elapsed().as_secs_f64() * 1000.0;
 
         let stats = renderer.checkpoint_stats();
-        println!("BENCH rep={rep} worst_case stepped={} ms={worst:.3}", widest.0);
+        println!(
+            "BENCH rep={rep} worst_case stepped={} ms={worst:.3}",
+            widest.0
+        );
         println!(
             "BENCH rep={rep} checkpoints entries={} bytes={} restores={}",
             stats.entries, stats.bytes, stats.restores
